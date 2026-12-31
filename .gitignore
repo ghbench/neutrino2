@@ -1,0 +1,9 @@
+*.exe
+neutrino2
+fermion_cpu_probe
+*.weights
+weights/
+build/
+*.log
+*.tmp
+*.n2kv

@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+project(neutrino2 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(ZLIB REQUIRED)
+find_package(nlohmann_json REQUIRED)
+find_package(OpenMP)
+
+add_library(fermion_v51 STATIC fermion_v51.cpp)
+target_link_libraries(fermion_v51 PUBLIC ZLIB::ZLIB nlohmann_json::nlohmann_json)
+target_include_directories(fermion_v51 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(fermion_cpu_probe fermion_cpu_probe.cpp)
+target_link_libraries(fermion_cpu_probe PRIVATE fermion_v51)
+
+add_executable(neutrino2 neutrino2.cpp)
+target_link_libraries(neutrino2 PRIVATE fermion_v51)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(neutrino2 PRIVATE OpenMP::OpenMP_CXX)
+endif()
+if(WIN32)
+    target_link_libraries(neutrino2 PRIVATE ws2_32)
+elseif(UNIX)
+    target_link_libraries(neutrino2 PRIVATE dl)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(fermion_v51 PRIVATE -O3)
+    target_compile_options(neutrino2 PRIVATE -O3)
+endif()
