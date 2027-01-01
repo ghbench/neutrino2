@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ zlib1g-dev nlohmann-json3-dev \
+            mingw-w64 libz-mingw-w64-dev
+
+      - name: Build Linux x86_64 binary
+        run: |
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux -j
+          strip build-linux/neutrino2
+          mkdir -p dist
+          cp build-linux/neutrino2 dist/neutrino2-linux-x86_64
+          ./dist/neutrino2-linux-x86_64 --help | head -n 5
+
+      - name: Build Windows x64 static binary (MinGW-w64)
+        run: |
+          mkdir -p third_party/nlohmann
+          cp -r /usr/include/nlohmann/* third_party/nlohmann/
+          x86_64-w64-mingw32-g++-posix -O3 -std=c++17 -static -fopenmp \
+            -I. -Ithird_party \
+            neutrino2.cpp fermion_v51.cpp -o dist/neutrino2-win64.exe \
+            -lz -lpthread -lws2_32
+          x86_64-w64-mingw32-strip dist/neutrino2-win64.exe
+          rm -rf third_party
+
+      - name: Verify Windows binary has no external runtime DLL dependencies
+        run: |
+          echo "=== Windows DLL Imports ==="
+          IMPORTS=$(x86_64-w64-mingw32-objdump -p dist/neutrino2-win64.exe | grep 'DLL Name:')
+          echo "$IMPORTS"
+          if echo "$IMPORTS" | grep -iE 'libgcc|libstdc\+\+|libwinpthread|libgomp|zlib|cuda|nvrtc'; then
+            echo "ERROR: Unexpected external runtime DLL dependency detected!"
+            exit 1
+          fi
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum neutrino2-win64.exe neutrino2-linux-x86_64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: neutrino2-binaries
+          path: dist/*
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/neutrino2-win64.exe
+            dist/neutrino2-linux-x86_64
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Automated, reproducible build of **neutrino2** \`${GITHUB_REF_NAME}\` built on GitHub Actions (\`ubuntu-latest\`) from commit \`${GITHUB_SHA}\`."
+            echo ""
+            echo "### Assets"
+            echo "- \`neutrino2-win64.exe\` — static Windows x64 binary (system DLLs only: \`KERNEL32.dll\`, \`msvcrt.dll\`, \`WS2_32.dll\`)"
+            echo "- \`neutrino2-linux-x86_64\` — Linux x86_64 binary"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "### Verify Provenance"
+            echo '```bash'
+            echo "gh attestation verify neutrino2-win64.exe --repo ${GITHUB_REPOSITORY}"
+            echo "gh attestation verify neutrino2-linux-x86_64 --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+            echo ""
+            echo "### Model Weights (Not Included)"
+            echo "Download \`neutrino-2-server.weights\`, \`tokenizer.json\`, and optional \`neutrino-2-draft-server.weights\` from [FermionResearch/Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2) (governed by Fermion Community License 1.1)."
+          } > release_notes.md
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release_notes.md \
+            --verify-tag

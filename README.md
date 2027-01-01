@@ -5,6 +5,7 @@ Standalone C++17 / CUDA inference engine for **Neutrino-2** (`FERMV51` + `FERMSP
 > [!NOTE]
 > - **Independent project:** This repository is not affiliated with, endorsed by, or officially supported by **Fermion Research**. Neutrino-2 and Fermion Research are trademarks of their respective owners.
 > - **AI-assisted development:** This codebase was developed with the assistance of AI coding tools (vibe coded) and is provided as-is. Please review carefully before production use.
+> - **Maintenance:** Provided as-is and not actively maintained; feel free to fork.
 
 - **GPU by default, auto CPU fallback:** Dynamically loads `nvcuda.dll` (Windows) or `libcuda.so.1` (Linux) using embedded AOT PTX for `sm_61` (Pascal), `sm_75` (Turing), and `sm_86` (Ampere+). Falls back automatically to OpenMP + AVX2/FMA CPU kernels if no compatible CUDA GPU is present (or pass `--cpu`).
 - **No external runtime DLLs (Windows static build):** Links only `KERNEL32.dll`, `msvcrt.dll`, and `WS2_32.dll`.
@@ -49,6 +50,15 @@ Model weights are **not** included in this repository. Download them directly fr
   - `neutrino-2-draft-server.weights` (optional, for `--draft` speculative decoding)
 
 Place them in a `weights/` directory (ignored by git). The weights are governed by the **Fermion Community License 1.1** (separate from this repository's MIT license).
+
+## Prebuilt Releases
+
+Tagged releases (`v*`) are built reproducibly on GitHub Actions via [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing `neutrino2-win64.exe` (static, zero external runtime DLLs), `neutrino2-linux-x86_64`, `SHA256SUMS.txt`, and SLSA build provenance attestations. Verify any downloaded binary with:
+
+```bash
+gh attestation verify neutrino2-win64.exe --repo ghbench/neutrino2
+gh attestation verify neutrino2-linux-x86_64 --repo ghbench/neutrino2
+```
 
 ## Building From Source
 
