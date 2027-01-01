@@ -39,139 +39,261 @@ jobs:
           cp build-linux/neutrino2 dist/neutrino2-linux-x86_64
           ./dist/neutrino2-linux-x86_64 --help | head -n 5
 
+      - name: Run CLI unit tests (ctest)
+        run: ctest --test-dir build-linux --output-on-failure
+
       - name: Smoke test all CLI flags (Linux binary)
         run: |
-          set -euo pipefail
-          BIN=./dist/neutrino2-linux-x86_64
-          PASS=0
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
 
-          assert_parse_ok() {
-            local desc="$1"
-            shift
-            local out rc=0
-            out=$("$BIN" "$@" 2>&1) || rc=$?
-            if [[ $rc -eq 0 || "$out" != *"Could not locate weights or tokenizer.json"* ]]; then
-              echo "FAIL [$desc]: rc=$rc output=$out"
-              exit 1
-            fi
-            PASS=$((PASS + 1))
-          }
+          BIN = "./dist/neutrino2-linux-x86_64"
+          passed = 0
 
-          assert_reject() {
-            local desc="$1"
-            local expected="$2"
-            shift 2
-            local out rc=0
-            out=$("$BIN" "$@" 2>&1) || rc=$?
-            if [[ $rc -eq 0 || "$out" != *"$expected"* ]]; then
-              echo "FAIL [$desc]: rc=$rc expected='$expected' output=$out"
-              exit 1
-            fi
-            PASS=$((PASS + 1))
-          }
+          def run_bin(args):
+              proc = subprocess.run([BIN] + args, capture_output=True, text=True)
+              return proc.returncode, (proc.stdout + proc.stderr)
 
-          assert_weights_stage() {
-            local desc="$1"
-            shift
-            local out rc=0
-            out=$("$BIN" "$@" 2>&1) || rc=$?
-            if [[ $rc -eq 0 || "$out" != *"Failed to open weights"* ]]; then
-              echo "FAIL [$desc]: rc=$rc output=$out"
-              exit 1
-            fi
-            PASS=$((PASS + 1))
-          }
+          def fail(desc, msg, rc=None, out=None):
+              detail = f"FAIL [{desc}]: {msg}"
+              if rc is not None:
+                  detail += f" | rc={rc}"
+              if out is not None:
+                  detail += f" | out={out.strip()}"
+              print(detail, file=sys.stderr)
+              sys.exit(1)
 
-          echo "=== Help flags ==="
-          HELP_OUT=$("$BIN" --help)
-          for tok in "--backend" "--cpu" "--no-spec" "--kv-cache" "--kv " "--max-seq" "--max-context" "--ctx" "--temp" "--temperature" "--thinking" "--effort" "--reasoning-effort" "--debug" "--debug-log"; do
-            if [[ "$HELP_OUT" != *"$tok"* ]]; then
-              echo "FAIL [--help]: missing '$tok'"
-              exit 1
-            fi
-          done
-          "$BIN" -h >/dev/null
-          PASS=$((PASS + 2))
+          def assert_parse_ok(desc, args, expected="Could not locate weights or tokenizer.json"):
+              global passed
+              rc, out = run_bin(args)
+              if rc == 0 or expected not in out:
+                  fail(desc, f"expected rc!=0 and {expected!r}", rc, out)
+              if "Unknown option" in out or "Missing value" in out:
+                  fail(desc, "unexpected parser rejection", rc, out)
+              passed += 1
 
-          echo "=== Modes & subcommands ==="
-          assert_parse_ok "default mode"
-          assert_parse_ok "--cli" --cli
-          assert_parse_ok "chat subcommand" chat
-          assert_parse_ok "--serve" --serve
-          assert_parse_ok "serve subcommand" serve
-          assert_parse_ok "--prompt" --prompt "hi"
-          echo "hello" > /tmp/prompt.txt
-          assert_parse_ok "--prompt-file" --prompt-file /tmp/prompt.txt
+          def assert_reject(desc, expected, args):
+              global passed
+              rc, out = run_bin(args)
+              if rc == 0 or expected not in out:
+                  fail(desc, f"expected rc!=0 and {expected!r}", rc, out)
+              passed += 1
 
-          echo "=== --backend & --cpu ==="
-          for bk in auto cuda gpu native cpu; do
-            assert_parse_ok "--backend $bk" --backend "$bk"
-          done
-          assert_parse_ok "--cpu" --cpu
-          assert_reject "--backend bogus" "Unknown --backend" --backend bogus
+          def assert_weights_stage(desc, args):
+              global passed
+              rc, out = run_bin(args)
+              if rc == 0 or "Failed to open weights" not in out:
+                  fail(desc, "expected rc!=0 and 'Failed to open weights'", rc, out)
+              passed += 1
 
-          echo "=== --kv and --kv-cache (all values + error) ==="
-          for flag in "--kv" "--kv-cache"; do
-            for kv in fp16 f16 q8 int8 balanced q4 n2kv4 int4 compact auto; do
-              assert_parse_ok "$flag $kv" "$flag" "$kv"
-            done
-            assert_reject "$flag bogus" "Unknown --kv-cache" "$flag" bogus
-          done
+          with tempfile.TemporaryDirectory() as tmp:
+              prompt_path = os.path.join(tmp, "prompt.txt")
+              with open(prompt_path, "wb") as f:
+                  f.write(b"hello world")
 
-          echo "=== Context length flags & k/K suffixes ==="
-          assert_parse_ok "--max-seq 512" --max-seq 512
-          assert_parse_ok "--max-seq 131072" --max-seq 131072
-          assert_parse_ok "--max-context 2k" --max-context 2k
-          assert_parse_ok "--max-context 16K" --max-context 16K
-          assert_parse_ok "--ctx 128k" --ctx 128k
+              m_path = os.path.join(tmp, "m.weights")
+              t_path = os.path.join(tmp, "t.json")
+              d_path = os.path.join(tmp, "d.weights")
+              open(m_path, "wb").close()
+              open(t_path, "wb").close()
 
-          echo "=== Speculative draft & --no-spec ==="
-          assert_parse_ok "--draft" --draft dummy.weights
-          assert_parse_ok "--draft + --no-spec" --draft dummy.weights --no-spec
-          assert_parse_ok "--draft-k" --draft-k 3
-          assert_parse_ok "--draft-p-min" --draft-p-min 0.6
+              # Build valid minimal GPT-2 byte-level tokenizer.json matching bpe_tokenizer.h
+              direct = set(list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256)))
+              vocab = {}
+              n = 0
+              for b in range(256):
+                  if b in direct:
+                      cp = b
+                  else:
+                      cp = 256 + n
+                      n += 1
+                  vocab[chr(cp)] = b
+              specials = [
+                  "<|message_system|>",
+                  "<|content_text|>",
+                  "<|end_message|>",
+                  "<|message_user|>",
+                  "<|message_model|>",
+                  "<|content_model_end_sampling|>",
+              ]
+              tok_json = {
+                  "model": {"vocab": vocab, "merges": []},
+                  "added_tokens": [{"id": 256 + i, "content": s} for i, s in enumerate(specials)],
+              }
+              tok_path = os.path.join(tmp, "smoke_tok.json")
+              with open(tok_path, "w", encoding="utf-8") as f:
+                  json.dump(tok_json, f)
 
-          echo "=== Sampling & penalties ==="
-          assert_parse_ok "--temp" --temp 0.6
-          assert_parse_ok "--temperature" --temperature 0.7
-          assert_parse_ok "--top-p" --top-p 0.9
-          assert_parse_ok "--min-p" --min-p 0.05
-          assert_parse_ok "--repeat-penalty" --repeat-penalty 1.1
-          assert_parse_ok "--repeat-last-n" --repeat-last-n 128
-          assert_parse_ok "--dry-multiplier" --dry-multiplier 0.5
-          assert_parse_ok "--dry-base" --dry-base 1.8
-          assert_parse_ok "--dry-allowed-length" --dry-allowed-length 3
-          assert_parse_ok "--dry-last-n" --dry-last-n 512
+              # 1. Bidirectional --help -> executable parity
+              print("=== 1. Dynamic --help -> executable parity ===")
+              rc, help_out = run_bin(["--help"])
+              if rc != 0 or "Usage:" not in help_out or "Options:" not in help_out:
+                  fail("--help", "unexpected help output", rc, help_out)
+              passed += 1
+              rc_h, help_h = run_bin(["-h"])
+              if rc_h != 0 or help_h != help_out:
+                  fail("-h", "-h output differs from --help", rc_h, help_h)
+              passed += 1
 
-          echo "=== Thinking / reasoning effort ==="
-          for flag in "--thinking" "--effort" "--reasoning-effort"; do
-            for val in none minimal low medium high xhigh 0.7; do
-              assert_parse_ok "$flag $val" "$flag" "$val"
-            done
-          done
-          assert_parse_ok "--thinking-budget" --thinking-budget 4096
+              flag_matrix = {
+                  # Boolean flags
+                  "--cli": None,
+                  "--serve": None,
+                  "--cpu": None,
+                  "--no-spec": None,
+                  "--raw": None,
+                  "--tokenize-only": None,
+                  "--profile": None,
+                  "--debug": None,
+                  # Value-taking flags
+                  "--backend": "cpu",
+                  "--cpu-cache-mb": "512",
+                  "--threads": "4",
+                  "--model": m_path,
+                  "--tokenizer": t_path,
+                  "--draft": d_path,
+                  "--prompt": "hi",
+                  "--prompt-file": prompt_path,
+                  "--max-tokens": "128",
+                  "--max-seq": "2048",
+                  "--max-context": "2k",
+                  "--ctx": "16K",
+                  "--prefill-chunk": "512",
+                  "--draft-k": "3",
+                  "--draft-p-min": "0.6",
+                  "--temp": "0.6",
+                  "--temperature": "0.7",
+                  "--top-p": "0.9",
+                  "--min-p": "0.05",
+                  "--repeat-penalty": "1.1",
+                  "--repeat-last-n": "128",
+                  "--dry-multiplier": "0.5",
+                  "--dry-base": "1.8",
+                  "--dry-allowed-length": "3",
+                  "--dry-last-n": "512",
+                  "--thinking": "medium",
+                  "--effort": "high",
+                  "--reasoning-effort": "low",
+                  "--thinking-budget": "4096",
+                  "--kv-cache": "q4",
+                  "--kv": "compact",
+                  "--host": "0.0.0.0",
+                  "--port": "9000",
+                  "--serve-cache-mb": "2048",
+                  "--prefix-cache-dir": os.path.join(tmp, "pc"),
+                  "--debug-log": os.path.join(tmp, "dbg.log"),
+              }
 
-          echo "=== Server, CPU, debug & misc flags ==="
-          assert_parse_ok "--host" --host 0.0.0.0
-          assert_parse_ok "--port" --port 9000
-          assert_parse_ok "--serve-cache-mb" --serve-cache-mb 2048
-          assert_parse_ok "--prefix-cache-dir" --prefix-cache-dir /tmp/pc
-          assert_parse_ok "--debug" --debug
-          assert_parse_ok "--debug-log" --debug-log /tmp/dbg.log
-          assert_parse_ok "--threads" --threads 4
-          assert_parse_ok "--cpu-cache-mb" --cpu-cache-mb 512
-          assert_parse_ok "--prefill-chunk" --prefill-chunk 512
-          assert_parse_ok "--max-tokens" --max-tokens 8192
-          assert_parse_ok "--raw" --raw
-          assert_parse_ok "--profile" --profile
-          assert_parse_ok "--tokenize-only" --tokenize-only
+              help_flags = sorted(set(re.findall(r"(?<!\w)--[a-z][a-z0-9-]*", help_out)))
+              if not help_flags:
+                  fail("--help parse", "no flags extracted from --help")
+              missing_from_matrix = [fl for fl in help_flags if fl not in flag_matrix]
+              if missing_from_matrix:
+                  fail("help parity", f"--help lists untested flags: {missing_from_matrix}")
+              missing_from_help = [fl for fl in flag_matrix if fl not in help_flags]
+              if missing_from_help:
+                  fail("help parity", f"test matrix flags missing from --help: {missing_from_help}")
+              passed += 2
 
-          echo "=== Named & positional model/tokenizer/draft/--no-spec ==="
-          touch /tmp/m.weights /tmp/t.json
-          assert_weights_stage "named + --no-spec" --model /tmp/m.weights --tokenizer /tmp/t.json --draft /tmp/d.weights --no-spec --backend cpu --kv compact --ctx 2k
-          assert_weights_stage "positional + --no-spec" /tmp/m.weights /tmp/t.json "hi" 16 /tmp/d.weights --no-spec
+              for fl in help_flags:
+                  sample_val = flag_matrix[fl]
+                  if sample_val is None:
+                      exp = "Could not locate tokenizer.json" if fl == "--tokenize-only" else "Could not locate weights or tokenizer.json"
+                      assert_parse_ok(f"help bool {fl}", [fl], expected=exp)
+                  else:
+                      assert_reject(f"help missing value {fl}", f"Missing value for option '{fl}'", [fl])
+                      if fl in ("--model", "--tokenizer"):
+                          other = ["--tokenizer", t_path] if fl == "--model" else ["--model", m_path]
+                          assert_weights_stage(f"help val {fl}", [fl, sample_val] + other)
+                      else:
+                          assert_parse_ok(f"help val {fl}", [fl, sample_val])
 
-          echo "ALL $PASS CLI FLAG SMOKE TESTS PASSED!"
+              # 2. Unknown flags, invalid enums, and end-of-options separator
+              print("=== 2. Unknown flags, invalid enums, and '--' ===")
+              for bad in ["--not-a-real-flag", "--dry-run", "-z"]:
+                  assert_reject(f"unknown {bad}", "Unknown option", [bad])
+              assert_reject("--backend bogus", "Unknown --backend", ["--backend", "bogus"])
+              assert_reject("--kv bogus", "Unknown --kv-cache", ["--kv", "bogus"])
+              assert_reject("--kv-cache bogus", "Unknown --kv-cache", ["--kv-cache", "bogus"])
+              assert_parse_ok("end-of-options --", ["--", "--not-a-flag"])
+
+              # 3. Subcommands, enum values, aliases, and named/positional --no-spec
+              print("=== 3. Subcommands, enums, aliases, and --no-spec ===")
+              assert_parse_ok("default mode", [])
+              assert_parse_ok("chat subcommand", ["chat"])
+              assert_parse_ok("serve subcommand", ["serve"])
+              for bk in ["auto", "cuda", "gpu", "native", "cpu"]:
+                  assert_parse_ok(f"--backend {bk}", ["--backend", bk])
+              for fl in ["--kv", "--kv-cache"]:
+                  for kv in ["fp16", "f16", "q8", "int8", "balanced", "q4", "n2kv4", "int4", "compact", "auto"]:
+                      assert_parse_ok(f"{fl} {kv}", [fl, kv])
+              for fl, vals in [
+                  ("--max-seq", ["512", "131072"]),
+                  ("--max-context", ["2k", "16K"]),
+                  ("--ctx", ["128k", "131072"]),
+              ]:
+                  for v in vals:
+                      assert_parse_ok(f"{fl} {v}", [fl, v])
+              for fl in ["--thinking", "--effort", "--reasoning-effort"]:
+                  for v in ["none", "minimal", "low", "medium", "high", "xhigh", "0.7"]:
+                      assert_parse_ok(f"{fl} {v}", [fl, v])
+              assert_parse_ok("--draft + --no-spec", ["--draft", d_path, "--no-spec"])
+              assert_weights_stage(
+                  "named + --no-spec",
+                  ["--model", m_path, "--tokenizer", t_path, "--draft", d_path, "--no-spec", "--backend", "cpu", "--kv", "compact", "--ctx", "2k"],
+              )
+              assert_weights_stage(
+                  "positional + --no-spec",
+                  [m_path, t_path, "hi", "16", d_path, "--no-spec"],
+              )
+
+              # 4. End-to-end --tokenize-only execution against synthetic tokenizer.json
+              print("=== 4. End-to-end --tokenize-only execution ===")
+              rc, out_raw = run_bin(["--tokenizer", tok_path, "--tokenize-only", "--raw", "--prompt", "hello world"])
+              if rc != 0 or "[Prompt] tokens=11 (raw)" not in out_raw:
+                  fail("tokenize raw", "expected rc=0 and '[Prompt] tokens=11 (raw)'", rc, out_raw)
+              passed += 1
+
+              rc, out_pf = run_bin(["--tokenizer", tok_path, "--tokenize-only", "--raw", "--prompt-file", prompt_path])
+              if rc != 0 or "[Prompt] tokens=11 (raw)" not in out_pf:
+                  fail("tokenize prompt-file", "expected rc=0 and '[Prompt] tokens=11 (raw)'", rc, out_pf)
+              passed += 1
+
+              def tok_count(extra_args):
+                  rc_t, out_t = run_bin(["--tokenizer", tok_path, "--tokenize-only", "--prompt", "hello world"] + extra_args)
+                  if rc_t != 0 or "(raw)" in out_t:
+                      fail(f"tokenize {extra_args}", "expected rc=0 chat-wrapped", rc_t, out_t)
+                  m = re.search(r"\[Prompt\] tokens=(\d+)", out_t)
+                  if not m:
+                      fail(f"tokenize {extra_args}", "missing token count", rc_t, out_t)
+                  return int(m.group(1))
+
+              n_none = tok_count(["--thinking", "none"])
+              if n_none <= 11:
+                  fail("tokenize chat wrap", f"expected chat-wrapped > 11 tokens, got {n_none}")
+              passed += 1
+              # Compare exact byte-level token count deltas against "--thinking none" ("0" + 2 assistant tokens):
+              # "0.45"/"0.75"/"0.25" = 4 bytes + 0 assistant tokens => n_none + 1
+              # "0.8"/"0.2"          = 3 bytes + 0 assistant tokens => n_none
+              for fl, val, expected_n in [
+                  ("--thinking", "medium", n_none + 1),
+                  ("--effort", "high", n_none),
+                  ("--effort", "0.75", n_none + 1),
+                  ("--reasoning-effort", "low", n_none),
+                  ("--reasoning-effort", "0.25", n_none + 1),
+              ]:
+                  n_eff = tok_count([fl, val])
+                  if n_eff != expected_n:
+                      fail(f"tokenize {fl} {val}", f"expected {expected_n} tokens, got {n_eff}")
+                  passed += 1
+
+          print(f"ALL {passed} BLACK-BOX CLI SMOKE TESTS PASSED!")
+          PY
 
       - name: Build Windows x64 static binary (MinGW-w64)
         run: |

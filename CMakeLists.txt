@@ -29,3 +29,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(fermion_v51 PRIVATE -O3)
     target_compile_options(neutrino2 PRIVATE -O3)
 endif()
+
+enable_testing()
+add_executable(test_cli test_cli.cpp)
+target_include_directories(test_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME cli_unit_tests COMMAND test_cli)
