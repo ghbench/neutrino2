@@ -20,26 +20,86 @@ permissions:
 
 jobs:
   build-linux:
-    name: Build (Linux x86_64)
+    name: Build (Linux x86_64, manylinux_2_28)
     runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build dependencies (glibc 2.28 + static zlib)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ zlib1g-dev nlohmann-json3-dev
+          dnf --enablerepo=powertools install -y zlib-devel zlib-static || \
+            dnf install -y zlib-devel zlib-static
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            dnf install -y cmake ninja-build
+          fi
+          mkdir -p third_party/nlohmann
+          curl -fsSL https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp \
+            -o third_party/nlohmann/json.hpp
+          gcc --version | head -n 1
+          ldd --version | head -n 1
 
-      - name: Build Linux x86_64 binary and test_cli
+      - name: Build portable Linux x86_64 binary and test_cli
         run: |
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DNEUTRINO2_PORTABLE_LINUX=ON \
+            -DNLOHMANN_JSON_INCLUDE_DIR="${PWD}/third_party"
           cmake --build build-linux -j
           strip build-linux/neutrino2
           mkdir -p dist-linux
           cp build-linux/neutrino2 dist-linux/neutrino2-linux-x86_64
           ./dist-linux/neutrino2-linux-x86_64 --help | head -n 5
+
+      - name: Verify Linux binary portability (glibc <= 2.28 & static runtime)
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          BIN = "dist-linux/neutrino2-linux-x86_64"
+          ALLOWED = {
+              "linux-vdso.so.1",
+              "libc.so.6",
+              "libm.so.6",
+              "libdl.so.2",
+              "libpthread.so.0",
+              "librt.so.1",
+              "ld-linux-x86-64.so.2",
+          }
+
+          ldd_out = subprocess.check_output(["ldd", BIN], text=True)
+          print("=== Linux ldd ===")
+          print(ldd_out.strip())
+          for line in ldd_out.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              lib = line.split()[0]
+              if lib.startswith("/lib64/ld-linux-x86-64.so.2"):
+                  continue
+              if lib not in ALLOWED:
+                  print(f"ERROR: Disallowed dynamic dependency: {lib}", file=sys.stderr)
+                  sys.exit(1)
+
+          dyn_out = subprocess.check_output(["objdump", "-T", BIN], text=True)
+          if "GLIBCXX_" in dyn_out:
+              print("ERROR: Unexpected dynamic GLIBCXX_* symbol found!", file=sys.stderr)
+              sys.exit(1)
+          if "GOMP_" in dyn_out:
+              print("ERROR: Unexpected dynamic GOMP_* symbol found!", file=sys.stderr)
+              sys.exit(1)
+
+          vers = sorted(set((int(a), int(b)) for a, b in re.findall(r"GLIBC_(\d+)\.(\d+)", dyn_out)))
+          max_ver = vers[-1] if vers else (0, 0)
+          print(f"Max required GLIBC symbol version: {max_ver[0]}.{max_ver[1]}")
+          if max_ver > (2, 28):
+              print(f"ERROR: Required GLIBC {max_ver[0]}.{max_ver[1]} exceeds 2.28!", file=sys.stderr)
+              sys.exit(1)
+          print("PORTABILITY CHECK PASSED (glibc <= 2.28, static libstdc++/libgcc/libgomp/zlib)")
+          PY
 
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
@@ -97,8 +157,8 @@ jobs:
           retention-days: 1
 
   test-linux:
-    name: Test (CLI Unit & Smoke Tests)
-    runs-on: ubuntu-latest
+    name: Test (CLI Unit & Smoke Tests on Ubuntu 24.04)
+    runs-on: ubuntu-24.04
     needs: [build-linux]
     steps:
       - name: Download Linux binary
@@ -536,7 +596,7 @@ jobs:
             fi
             echo "### Assets"
             echo "- \`neutrino2-win64.exe\` — static Windows x64 binary (system DLLs only: \`KERNEL32.dll\`, \`msvcrt.dll\`, \`WS2_32.dll\`)"
-            echo "- \`neutrino2-linux-x86_64\` — Linux x86_64 binary"
+            echo "- \`neutrino2-linux-x86_64\` — portable Linux x86_64 binary (glibc >= 2.28, statically linked \`libstdc++\`/\`libgcc\`/\`libgomp\`/\`zlib\`)"
             echo "- \`SHA256SUMS.txt\` — SHA-256 checksums"
             echo ""
             echo "### SHA-256 Checksums"
