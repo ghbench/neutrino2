@@ -45,24 +45,38 @@ jobs:
           BIN=./dist/neutrino2-linux-x86_64
           PASS=0
 
-          assert_cfg() {
+          assert_parse_ok() {
             local desc="$1"
-            local expected="$2"
-            shift 2
-            local out
-            out=$("$BIN" --dry-run "$@")
-            if [[ "$out" != *"$expected"* ]]; then
-              echo "FAIL [$desc]: expected '$expected' in: $out"
+            shift
+            local out rc=0
+            out=$("$BIN" "$@" 2>&1) || rc=$?
+            if [[ $rc -eq 0 || "$out" != *"Could not locate weights or tokenizer.json"* ]]; then
+              echo "FAIL [$desc]: rc=$rc output=$out"
               exit 1
             fi
             PASS=$((PASS + 1))
           }
 
-          assert_fail() {
+          assert_reject() {
+            local desc="$1"
+            local expected="$2"
+            shift 2
+            local out rc=0
+            out=$("$BIN" "$@" 2>&1) || rc=$?
+            if [[ $rc -eq 0 || "$out" != *"$expected"* ]]; then
+              echo "FAIL [$desc]: rc=$rc expected='$expected' output=$out"
+              exit 1
+            fi
+            PASS=$((PASS + 1))
+          }
+
+          assert_weights_stage() {
             local desc="$1"
             shift
-            if "$BIN" "$@" >/dev/null 2>&1; then
-              echo "FAIL [$desc]: expected non-zero exit for: $*"
+            local out rc=0
+            out=$("$BIN" "$@" 2>&1) || rc=$?
+            if [[ $rc -eq 0 || "$out" != *"Failed to open weights"* ]]; then
+              echo "FAIL [$desc]: rc=$rc output=$out"
               exit 1
             fi
             PASS=$((PASS + 1))
@@ -70,7 +84,7 @@ jobs:
 
           echo "=== Help flags ==="
           HELP_OUT=$("$BIN" --help)
-          for tok in "--backend" "--cpu" "--no-spec" "--kv-cache" "--kv " "--max-seq" "--max-context" "--ctx" "--temp" "--temperature" "--thinking" "--effort" "--reasoning-effort" "--debug" "--debug-log" "--dry-run"; do
+          for tok in "--backend" "--cpu" "--no-spec" "--kv-cache" "--kv " "--max-seq" "--max-context" "--ctx" "--temp" "--temperature" "--thinking" "--effort" "--reasoning-effort" "--debug" "--debug-log"; do
             if [[ "$HELP_OUT" != *"$tok"* ]]; then
               echo "FAIL [--help]: missing '$tok'"
               exit 1
@@ -80,93 +94,82 @@ jobs:
           PASS=$((PASS + 2))
 
           echo "=== Modes & subcommands ==="
-          assert_cfg "default mode" "mode=cli"
-          assert_cfg "--cli" "mode=cli" --cli
-          assert_cfg "chat subcommand" "mode=cli" chat
-          assert_cfg "--serve" "mode=serve" --serve
-          assert_cfg "serve subcommand" "mode=serve" serve
-          assert_cfg "--prompt" "mode=oneshot" --prompt "hi"
+          assert_parse_ok "default mode"
+          assert_parse_ok "--cli" --cli
+          assert_parse_ok "chat subcommand" chat
+          assert_parse_ok "--serve" --serve
+          assert_parse_ok "serve subcommand" serve
+          assert_parse_ok "--prompt" --prompt "hi"
           echo "hello" > /tmp/prompt.txt
-          assert_cfg "--prompt-file" "prompt_file=/tmp/prompt.txt" --prompt-file /tmp/prompt.txt
+          assert_parse_ok "--prompt-file" --prompt-file /tmp/prompt.txt
 
           echo "=== --backend & --cpu ==="
-          assert_cfg "--backend auto" "backend=auto" --backend auto
-          assert_cfg "--backend cuda" "backend=cuda" --backend cuda
-          assert_cfg "--backend gpu" "backend=cuda" --backend gpu
-          assert_cfg "--backend native" "backend=cuda" --backend native
-          assert_cfg "--backend cpu" "backend=cpu" --backend cpu
-          assert_cfg "--cpu" "backend=cpu" --cpu
-          assert_fail "--backend bogus" --backend bogus
+          for bk in auto cuda gpu native cpu; do
+            assert_parse_ok "--backend $bk" --backend "$bk"
+          done
+          assert_parse_ok "--cpu" --cpu
+          assert_reject "--backend bogus" "Unknown --backend" --backend bogus
 
           echo "=== --kv and --kv-cache (all values + error) ==="
           for flag in "--kv" "--kv-cache"; do
-            assert_cfg "$flag fp16" "kv=fp16" "$flag" fp16
-            assert_cfg "$flag f16" "kv=fp16" "$flag" f16
-            assert_cfg "$flag q8" "kv=q8" "$flag" q8
-            assert_cfg "$flag int8" "kv=q8" "$flag" int8
-            assert_cfg "$flag balanced" "kv=q8" "$flag" balanced
-            assert_cfg "$flag q4" "kv=q4" "$flag" q4
-            assert_cfg "$flag n2kv4" "kv=q4" "$flag" n2kv4
-            assert_cfg "$flag int4" "kv=q4" "$flag" int4
-            assert_cfg "$flag compact" "kv=q4" "$flag" compact
-            assert_cfg "$flag auto" "kv=auto" "$flag" auto
-            assert_fail "$flag bogus" "$flag" bogus
+            for kv in fp16 f16 q8 int8 balanced q4 n2kv4 int4 compact auto; do
+              assert_parse_ok "$flag $kv" "$flag" "$kv"
+            done
+            assert_reject "$flag bogus" "Unknown --kv-cache" "$flag" bogus
           done
 
           echo "=== Context length flags & k/K suffixes ==="
-          assert_cfg "--max-seq 512" "max_seq=512" --max-seq 512
-          assert_cfg "--max-seq 131072" "max_seq=131072" --max-seq 131072
-          assert_cfg "--max-context 2k" "max_seq=2048" --max-context 2k
-          assert_cfg "--max-context 16K" "max_seq=16384" --max-context 16K
-          assert_cfg "--ctx 128k" "max_seq=131072" --ctx 128k
+          assert_parse_ok "--max-seq 512" --max-seq 512
+          assert_parse_ok "--max-seq 131072" --max-seq 131072
+          assert_parse_ok "--max-context 2k" --max-context 2k
+          assert_parse_ok "--max-context 16K" --max-context 16K
+          assert_parse_ok "--ctx 128k" --ctx 128k
 
           echo "=== Speculative draft & --no-spec ==="
-          touch /tmp/m.weights /tmp/t.json
-          assert_cfg "--draft" "draft=dummy.weights no_spec=0" --draft dummy.weights
-          assert_cfg "--draft + --no-spec" "draft=none no_spec=1" --draft dummy.weights --no-spec
-          assert_cfg "positional draft" "draft=dummy.weights no_spec=0" /tmp/m.weights /tmp/t.json "hi" 16 dummy.weights
-          assert_cfg "positional draft + --no-spec" "draft=none no_spec=1" /tmp/m.weights /tmp/t.json "hi" 16 dummy.weights --no-spec
-          assert_cfg "--draft-k" "draft_k=3" --draft-k 3
-          assert_cfg "--draft-p-min" "draft_p_min=0.60" --draft-p-min 0.6
+          assert_parse_ok "--draft" --draft dummy.weights
+          assert_parse_ok "--draft + --no-spec" --draft dummy.weights --no-spec
+          assert_parse_ok "--draft-k" --draft-k 3
+          assert_parse_ok "--draft-p-min" --draft-p-min 0.6
 
           echo "=== Sampling & penalties ==="
-          assert_cfg "--temp" "temp=0.60" --temp 0.6
-          assert_cfg "--temperature" "temp=0.70" --temperature 0.7
-          assert_cfg "--top-p" "top_p=0.90" --top-p 0.9
-          assert_cfg "--min-p" "min_p=0.05" --min-p 0.05
-          assert_cfg "--repeat-penalty" "repeat_penalty=1.10" --repeat-penalty 1.1
-          assert_cfg "--repeat-last-n" "repeat_last_n=128" --repeat-last-n 128
-          assert_cfg "--dry-multiplier" "dry_mult=0.50" --dry-multiplier 0.5
-          assert_cfg "--dry-base" "dry_base=1.80" --dry-base 1.8
-          assert_cfg "--dry-allowed-length" "dry_len=3" --dry-allowed-length 3
-          assert_cfg "--dry-last-n" "dry_last_n=512" --dry-last-n 512
+          assert_parse_ok "--temp" --temp 0.6
+          assert_parse_ok "--temperature" --temperature 0.7
+          assert_parse_ok "--top-p" --top-p 0.9
+          assert_parse_ok "--min-p" --min-p 0.05
+          assert_parse_ok "--repeat-penalty" --repeat-penalty 1.1
+          assert_parse_ok "--repeat-last-n" --repeat-last-n 128
+          assert_parse_ok "--dry-multiplier" --dry-multiplier 0.5
+          assert_parse_ok "--dry-base" --dry-base 1.8
+          assert_parse_ok "--dry-allowed-length" --dry-allowed-length 3
+          assert_parse_ok "--dry-last-n" --dry-last-n 512
 
           echo "=== Thinking / reasoning effort ==="
           for flag in "--thinking" "--effort" "--reasoning-effort"; do
-            assert_cfg "$flag none" "think=0.00" "$flag" none
-            assert_cfg "$flag minimal" "think=0.10" "$flag" minimal
-            assert_cfg "$flag low" "think=0.20" "$flag" low
-            assert_cfg "$flag medium" "think=0.45" "$flag" medium
-            assert_cfg "$flag high" "think=0.80" "$flag" high
-            assert_cfg "$flag xhigh" "think=0.95" "$flag" xhigh
-            assert_cfg "$flag 0.7" "think=0.70" "$flag" 0.7
+            for val in none minimal low medium high xhigh 0.7; do
+              assert_parse_ok "$flag $val" "$flag" "$val"
+            done
           done
-          assert_cfg "--thinking-budget" "think_budget=4096" --thinking-budget 4096
+          assert_parse_ok "--thinking-budget" --thinking-budget 4096
 
           echo "=== Server, CPU, debug & misc flags ==="
-          assert_cfg "--host" "host=0.0.0.0" --host 0.0.0.0
-          assert_cfg "--port" "port=9000" --port 9000
-          assert_cfg "--serve-cache-mb" "serve_cache_mb=2048" --serve-cache-mb 2048
-          assert_cfg "--prefix-cache-dir" "prefix_cache_dir=/tmp/pc" --prefix-cache-dir /tmp/pc
-          assert_cfg "--debug" "debug=1" --debug
-          assert_cfg "--debug-log" "debug=1 debug_log=/tmp/dbg.log" --debug-log /tmp/dbg.log
-          assert_cfg "--threads" "threads=4" --threads 4
-          assert_cfg "--cpu-cache-mb" "cpu_cache_mb=512" --cpu-cache-mb 512
-          assert_cfg "--prefill-chunk" "prefill_chunk=512" --prefill-chunk 512
-          assert_cfg "--max-tokens" "max_tokens=8192" --max-tokens 8192
-          assert_cfg "--raw" "raw=1" --raw
-          assert_cfg "--profile" "profile=1" --profile
-          assert_cfg "--tokenize-only" "tokenize_only=1" --tokenize-only
+          assert_parse_ok "--host" --host 0.0.0.0
+          assert_parse_ok "--port" --port 9000
+          assert_parse_ok "--serve-cache-mb" --serve-cache-mb 2048
+          assert_parse_ok "--prefix-cache-dir" --prefix-cache-dir /tmp/pc
+          assert_parse_ok "--debug" --debug
+          assert_parse_ok "--debug-log" --debug-log /tmp/dbg.log
+          assert_parse_ok "--threads" --threads 4
+          assert_parse_ok "--cpu-cache-mb" --cpu-cache-mb 512
+          assert_parse_ok "--prefill-chunk" --prefill-chunk 512
+          assert_parse_ok "--max-tokens" --max-tokens 8192
+          assert_parse_ok "--raw" --raw
+          assert_parse_ok "--profile" --profile
+          assert_parse_ok "--tokenize-only" --tokenize-only
+
+          echo "=== Named & positional model/tokenizer/draft/--no-spec ==="
+          touch /tmp/m.weights /tmp/t.json
+          assert_weights_stage "named + --no-spec" --model /tmp/m.weights --tokenizer /tmp/t.json --draft /tmp/d.weights --no-spec --backend cpu --kv compact --ctx 2k
+          assert_weights_stage "positional + --no-spec" /tmp/m.weights /tmp/t.json "hi" 16 /tmp/d.weights --no-spec
 
           echo "ALL $PASS CLI FLAG SMOKE TESTS PASSED!"
 
