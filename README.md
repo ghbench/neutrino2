@@ -2,6 +2,10 @@
 
 Standalone C++17 / CUDA inference engine for **Neutrino-2** (`FERMV51` + `FERMSPC1`) — a single portable binary with zero Python or CUDA Toolkit runtime dependencies.
 
+> [!NOTE]
+> - **Independent project:** This repository is not affiliated with, endorsed by, or officially supported by **Fermion Research**. Neutrino-2 and Fermion Research are trademarks of their respective owners.
+> - **AI-assisted development:** This codebase was developed with the assistance of AI coding tools (vibe coded) and is provided as-is. Please review carefully before production use.
+
 - **GPU by default, auto CPU fallback:** Dynamically loads `nvcuda.dll` (Windows) or `libcuda.so.1` (Linux) using embedded AOT PTX for `sm_61` (Pascal), `sm_75` (Turing), and `sm_86` (Ampere+). Falls back automatically to OpenMP + AVX2/FMA CPU kernels if no compatible CUDA GPU is present (or pass `--cpu`).
 - **No external runtime DLLs (Windows static build):** Links only `KERNEL32.dll`, `msvcrt.dll`, and `WS2_32.dll`.
 - **Fits on 6–8 GB GPUs:** Runs the native ~4.8 GB `FERMV51` weights directly without re-quantizing, with `fp16`, `q8`, or `q4` (`n2kv4`) KV cache on both GPU and CPU.
