@@ -11,6 +11,7 @@
 #include "neutrino2_cuda_kernels.cuh"
 #include "neutrino2_ptx.h"
 #include "neutrino2_cpu_kernels.h"
+#include "neutrino2_cli.h"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -1044,60 +1045,12 @@ void run_layer_pass_gpu(
     ck(prof->rest, tp);
 }
 
-struct SampleParams {
-    float temp = 0.0f;
-    float top_p = 0.95f;
-    float min_p = 0.05f;
-    float repeat_penalty = 1.0f;
-    int repeat_last_n = 64;
-    float dry_multiplier = 0.0f;
-    float dry_base = 1.75f;
-    int dry_allowed_length = 2;
-    int dry_penalty_last_n = 256;
-
-    bool needs_sampling() const {
-        return temp > 0.0f || repeat_penalty != 1.0f || dry_multiplier > 0.0f;
-    }
-};
-
-static float parse_thinking_effort(const std::string& raw) {
-    std::string s = raw;
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (s == "none" || s == "off" || s == "false" || s == "0") return 0.0f;
-    if (s == "minimal") return 0.1f;
-    if (s == "low") return 0.2f;
-    if (s == "medium" || s == "med" || s == "1") return 0.45f;
-    if (s == "high" || s == "2") return 0.8f;
-    if (s == "xhigh" || s == "max") return 0.95f;
-    char* endp = nullptr;
-    float v = std::strtof(s.c_str(), &endp);
-    if (endp == s.c_str()) return 0.0f;
-    return std::max(0.0f, std::min(0.99f, v));
-}
-
-static int parse_ctx_len(const std::string& raw) {
-    size_t a = 0, b = raw.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
-    std::string s = raw.substr(a, b - a);
-    if (s.empty()) return 512;
-    bool is_k = (s.back() == 'k' || s.back() == 'K');
-    if (is_k) s.pop_back();
-    double v = std::atof(s.c_str());
-    int n = is_k ? static_cast<int>(std::llround(v * 1024.0)) : static_cast<int>(std::llround(v));
-    return std::max(256, n);
-}
-
-static std::string format_effort_str(float e) {
-    if (e <= 0.0f) return "0";
-    e = std::min(0.99f, e);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f", e);
-    std::string s(buf);
-    while (!s.empty() && s.back() == '0') s.pop_back();
-    if (!s.empty() && s.back() == '.') s.pop_back();
-    return s.empty() ? "0" : s;
-}
+using n2_cli::SampleParams;
+using n2_cli::parse_thinking_effort;
+using n2_cli::parse_ctx_len;
+using n2_cli::format_effort_str;
+using n2_cli::to_lower_str;
+static_assert(n2_cli::DRAFT_MAX_STEPS == DRAFT_MAX_STEPS, "DRAFT_MAX_STEPS mismatch");
 
 static int default_thinking_budget(float e) {
     if (e <= 0.0f) return 0;
@@ -1932,11 +1885,6 @@ static std::string trim_ws(const std::string& s) {
     while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
     while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
     return s.substr(a, b - a);
-}
-
-static std::string to_lower_str(std::string s) {
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return s;
 }
 
 static nlohmann::json parse_json_object_or_empty(const nlohmann::json& v) {
@@ -3217,160 +3165,48 @@ int main(int argc, char** argv) {
     auto slash = exe_path.find_last_of("/\\");
     if (slash != std::string::npos) exe_dir = exe_path.substr(0, slash);
 
-    std::string wpath, tpath, dpath, prompt_file, host = "127.0.0.1";
-    std::string prompt;
-    bool has_prompt = false, raw_mode = false, profile = false, cli_mode = false, serve_mode = false, max_seq_set = false;
-    bool force_cpu = false, force_gpu = false, no_spec = false, kv_auto = false, tokenize_only = false;
-    int num_threads = 0;
-    int cpu_cache_mb = 1024;
-    int max_tokens = -1;
-    int draft_k = 4;
-    float draft_p_min = 0.4f;
-    int prefill_chunk = 256;
-    bool prefill_chunk_set = false;
-    int max_seq = 512;
-    int port = 8080;
-    int serve_cache_mb = 512;
-    std::string prefix_cache_dir;
-    bool debug_log = false;
-    std::string debug_log_path;
-    float thinking_effort = 0.0f;
-    int thinking_budget_arg = -1; // -1 = auto, 0 = unlimited
-    int kv_mode = 0; // 0=fp16, 1=q4, 2=q8
-    SampleParams def_sp;
-
-    std::vector<std::string> pos_args;
-    for (int a = 1; a < argc; ++a) {
-        std::string arg = argv[a];
-        if (a == 1 && arg == "serve") { serve_mode = true; continue; }
-        if (a == 1 && arg == "chat") { cli_mode = true; continue; }
-        if (arg == "-h" || arg == "--help") {
-            std::printf(
-                "Usage:\n"
-                "  %s                              Start interactive CLI (GPU default, auto CPU fallback)\n"
-                "  %s --cli | chat                 Interactive multi-turn CLI chat\n"
-                "  %s --serve | serve [--host H] [--port P]  OpenAI-compatible HTTP server\n"
-                "  %s <weights> <tokenizer> [prompt] [max_tokens] [draft.weights] [options]\n\n"
-                "Options:\n"
-                "  --backend MODE          Execution backend: auto (default), cuda|gpu|native, or cpu\n"
-                "  --cpu                   Alias for --backend cpu (skip CUDA probing)\n"
-                "  --cpu-cache-mb N        CPU hot-expert int8 cache MiB (default: 1024, 0=off)\n"
-                "  --threads N             OpenMP thread count for CPU backend\n"
-                "  --model PATH            Path to neutrino-2-server.weights\n"
-                "  --tokenizer PATH        Path to tokenizer.json\n"
-                "  --draft PATH            Path to neutrino-2-draft-server.weights\n"
-                "  --no-spec               Disable speculative decoding (do not load draft even if provided)\n"
-                "  --prompt TEXT           One-shot prompt\n"
-                "  --prompt-file PATH      Read one-shot prompt from file\n"
-                "  --max-tokens N          Max tokens to generate (default: 128 one-shot, 512 cli/serve)\n"
-                "  --max-seq N             Max sequence context (supports k/K suffix, e.g. 16k, 128k)\n"
-                "  --max-context N         Alias for --max-seq\n"
-                "  --ctx N                 Alias for --max-seq\n"
-                "  --prefill-chunk N       Prefill batch size 1..1024 (default: auto)\n"
-                "  --draft-k N             Speculative draft steps (default: 4)\n"
-                "  --draft-p-min F         Draft confidence early-stop threshold (default: 0.4, 0=off)\n"
-                "  --temp F                Sampling temperature (default: 0 = greedy)\n"
-                "  --temperature F         Alias for --temp\n"
-                "  --top-p F               Nucleus top-p (default: 0.95)\n"
-                "  --min-p F               Min-p threshold (default: 0.05)\n"
-                "  --repeat-penalty F      Repetition penalty (default: 1.0 = off)\n"
-                "  --repeat-last-n N       Window for repeat penalty (default: 64)\n"
-                "  --dry-multiplier F      DRY repetition penalty multiplier (default: 0.0 = off)\n"
-                "  --dry-base F            DRY exponential base (default: 1.75)\n"
-                "  --dry-allowed-length N  DRY allowed match length (default: 2)\n"
-                "  --dry-last-n N          DRY lookback window (default: 256)\n"
-                "  --thinking VAL          Thinking effort: none|minimal|low|medium|high|xhigh or 0.0..0.99 (default: 0)\n"
-                "  --effort VAL            Alias for --thinking\n"
-                "  --reasoning-effort VAL  Alias for --thinking\n"
-                "  --thinking-budget N     Max thinking tokens (default: auto from effort, 0=unlimited)\n"
-                "  --kv-cache MODE         KV cache precision (GPU & CPU): fp16 (default), q8|balanced, q4|n2kv4|compact, or auto\n"
-                "  --kv MODE               Alias for --kv-cache\n"
-                "  --serve-cache-mb N      Server host-RAM LRU prefix KV cache MiB (default: 512, 0=off)\n"
-                "  --prefix-cache-dir PATH Optional directory for disk-spilled prefix KV cache entries\n"
-                "  --raw                   Do not wrap prompt in chat template\n"
-                "  --tokenize-only         Print prompt token count and exit\n"
-                "  --profile               Print stage timings (GPU)\n"
-                "  --debug                 Enable verbose HTTP/prompt/generation debug logs (--serve)\n"
-                "  --debug-log PATH        Write debug logs to file (implies --debug)\n",
-                argv[0], argv[0], argv[0], argv[0]);
-            return 0;
-        }
-        else if (arg == "--backend" && a + 1 < argc) {
-            std::string bk = to_lower_str(argv[++a]);
-            if (bk == "cpu") { force_cpu = true; force_gpu = false; }
-            else if (bk == "cuda" || bk == "gpu" || bk == "native") { force_cpu = false; force_gpu = true; }
-            else if (bk == "auto") { force_cpu = false; force_gpu = false; }
-            else {
-                std::fprintf(stderr, "Unknown --backend '%s'. Expected: auto, cuda, gpu, native, or cpu.\n", bk.c_str());
-                return 1;
-            }
-        }
-        else if (arg == "--cpu") { force_cpu = true; force_gpu = false; }
-        else if (arg == "--no-spec") no_spec = true;
-        else if (arg == "--cpu-cache-mb" && a + 1 < argc) cpu_cache_mb = std::max(0, std::atoi(argv[++a]));
-        else if (arg == "--threads" && a + 1 < argc) num_threads = std::max(1, std::atoi(argv[++a]));
-        else if (arg == "--tokenize-only") tokenize_only = true;
-        else if (arg == "--cli") cli_mode = true;
-        else if (arg == "--serve") serve_mode = true;
-        else if (arg == "--raw") raw_mode = true;
-        else if (arg == "--profile") profile = true;
-        else if (arg == "--model" && a + 1 < argc) wpath = argv[++a];
-        else if (arg == "--tokenizer" && a + 1 < argc) tpath = argv[++a];
-        else if (arg == "--draft" && a + 1 < argc) dpath = argv[++a];
-        else if (arg == "--host" && a + 1 < argc) host = argv[++a];
-        else if (arg == "--port" && a + 1 < argc) port = std::atoi(argv[++a]);
-        else if (arg == "--serve-cache-mb" && a + 1 < argc) serve_cache_mb = std::max(0, std::atoi(argv[++a]));
-        else if (arg == "--prefix-cache-dir" && a + 1 < argc) prefix_cache_dir = argv[++a];
-        else if (arg == "--debug") debug_log = true;
-        else if (arg == "--debug-log" && a + 1 < argc) { debug_log_path = argv[++a]; debug_log = true; }
-        else if ((arg == "--temp" || arg == "--temperature") && a + 1 < argc) def_sp.temp = std::max(0.0f, static_cast<float>(std::atof(argv[++a])));
-        else if (arg == "--top-p" && a + 1 < argc) def_sp.top_p = std::max(0.01f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
-        else if (arg == "--min-p" && a + 1 < argc) def_sp.min_p = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
-        else if (arg == "--repeat-penalty" && a + 1 < argc) def_sp.repeat_penalty = std::max(0.1f, static_cast<float>(std::atof(argv[++a])));
-        else if (arg == "--repeat-last-n" && a + 1 < argc) def_sp.repeat_last_n = std::max(0, std::atoi(argv[++a]));
-        else if (arg == "--dry-multiplier" && a + 1 < argc) def_sp.dry_multiplier = std::max(0.0f, static_cast<float>(std::atof(argv[++a])));
-        else if (arg == "--dry-base" && a + 1 < argc) def_sp.dry_base = std::max(1.0f, static_cast<float>(std::atof(argv[++a])));
-        else if (arg == "--dry-allowed-length" && a + 1 < argc) def_sp.dry_allowed_length = std::max(1, std::atoi(argv[++a]));
-        else if (arg == "--dry-last-n" && a + 1 < argc) def_sp.dry_penalty_last_n = std::max(0, std::atoi(argv[++a]));
-        else if ((arg == "--thinking" || arg == "--effort" || arg == "--reasoning-effort") && a + 1 < argc) thinking_effort = parse_thinking_effort(argv[++a]);
-        else if (arg == "--thinking-budget" && a + 1 < argc) thinking_budget_arg = std::max(0, std::atoi(argv[++a]));
-        else if ((arg == "--kv-cache" || arg == "--kv") && a + 1 < argc) {
-            std::string kv = to_lower_str(argv[++a]);
-            if (kv == "auto") { kv_auto = true; }
-            else if (kv == "q4" || kv == "n2kv4" || kv == "int4" || kv == "compact") { kv_mode = 1; kv_auto = false; }
-            else if (kv == "q8" || kv == "int8" || kv == "balanced") { kv_mode = 2; kv_auto = false; }
-            else { kv_mode = 0; kv_auto = false; }
-        }
-        else if (arg == "--prompt" && a + 1 < argc) { prompt = argv[++a]; has_prompt = true; }
-        else if (arg == "--max-tokens" && a + 1 < argc) max_tokens = std::atoi(argv[++a]);
-        else if (arg == "--draft-k" && a + 1 < argc) draft_k = std::max(1, std::min(DRAFT_MAX_STEPS, std::atoi(argv[++a])));
-        else if (arg == "--draft-p-min" && a + 1 < argc) draft_p_min = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
-        else if (arg == "--prefill-chunk" && a + 1 < argc) { prefill_chunk = std::max(1, std::min(1024, std::atoi(argv[++a]))); prefill_chunk_set = true; }
-        else if ((arg == "--max-seq" || arg == "--max-context" || arg == "--ctx") && a + 1 < argc) { max_seq = parse_ctx_len(argv[++a]); max_seq_set = true; }
-        else if (arg == "--prompt-file" && a + 1 < argc) { prompt_file = argv[++a]; has_prompt = true; }
-        else pos_args.push_back(arg);
-    }
-
-    size_t pi = 0;
-    if (wpath.empty() && pi < pos_args.size() && file_exists(pos_args[pi])) {
-        wpath = pos_args[pi++];
-        if (tpath.empty() && pi < pos_args.size() && file_exists(pos_args[pi])) tpath = pos_args[pi++];
-    }
-    if (!has_prompt && pi < pos_args.size()) { prompt = pos_args[pi++]; has_prompt = true; }
-    if (max_tokens < 0 && pi < pos_args.size()) max_tokens = std::atoi(pos_args[pi++].c_str());
-    if (dpath.empty() && pi < pos_args.size()) dpath = pos_args[pi++];
-    if (no_spec) dpath.clear();
-
-    if (wpath.empty()) wpath = find_asset(exe_dir, {"neutrino-2-server.weights"});
-    if (tpath.empty()) tpath = find_asset(exe_dir, {"tokenizer.json"});
-    if (wpath.empty() || tpath.empty()) {
-        std::fprintf(stderr, "Could not locate weights or tokenizer.json. Pass --model <weights> --tokenizer <tokenizer.json>.\n");
+    n2_cli::CliConfig cfg;
+    std::string cli_err;
+    if (!n2_cli::parse_cli_args(argc, argv, cfg, cli_err, file_exists)) {
+        std::fprintf(stderr, "%s\n", cli_err.c_str());
         return 1;
     }
+    if (cfg.show_help) {
+        std::fputs(n2_cli::format_cli_help(argc > 0 ? argv[0] : "neutrino2").c_str(), stdout);
+        return 0;
+    }
 
-    if (!cli_mode && !serve_mode && !has_prompt) cli_mode = true;
-    if (max_tokens < 0) max_tokens = (cli_mode || serve_mode) ? 512 : 128;
-    if (!max_seq_set && (cli_mode || serve_mode)) max_seq = 2048;
+    std::string& wpath = cfg.wpath;
+    std::string& tpath = cfg.tpath;
+    std::string& dpath = cfg.dpath;
+    std::string& prompt_file = cfg.prompt_file;
+    std::string& host = cfg.host;
+    std::string& prompt = cfg.prompt;
+    bool& raw_mode = cfg.raw_mode;
+    bool& profile = cfg.profile;
+    bool& cli_mode = cfg.cli_mode;
+    bool& serve_mode = cfg.serve_mode;
+    bool& force_cpu = cfg.force_cpu;
+    bool& force_gpu = cfg.force_gpu;
+    bool& kv_auto = cfg.kv_auto;
+    bool& tokenize_only = cfg.tokenize_only;
+    int& num_threads = cfg.num_threads;
+    int& cpu_cache_mb = cfg.cpu_cache_mb;
+    int& max_tokens = cfg.max_tokens;
+    int& draft_k = cfg.draft_k;
+    float& draft_p_min = cfg.draft_p_min;
+    int& prefill_chunk = cfg.prefill_chunk;
+    bool& prefill_chunk_set = cfg.prefill_chunk_set;
+    int& max_seq = cfg.max_seq;
+    int& port = cfg.port;
+    int& serve_cache_mb = cfg.serve_cache_mb;
+    std::string& prefix_cache_dir = cfg.prefix_cache_dir;
+    bool& debug_log = cfg.debug_log;
+    std::string& debug_log_path = cfg.debug_log_path;
+    float& thinking_effort = cfg.thinking_effort;
+    int& thinking_budget_arg = cfg.thinking_budget_arg;
+    int& kv_mode = cfg.kv_mode;
+    SampleParams& def_sp = cfg.def_sp;
 
     if (!prompt_file.empty()) {
         std::FILE* pf = std::fopen(prompt_file.c_str(), "rb");
@@ -3383,6 +3219,26 @@ int main(int argc, char** argv) {
         std::fclose(pf);
     }
 
+    if (tpath.empty()) tpath = find_asset(exe_dir, {"tokenizer.json"});
+    if (tokenize_only) {
+        if (tpath.empty()) {
+            std::fprintf(stderr, "Could not locate tokenizer.json. Pass --tokenizer <tokenizer.json>.\n");
+            return 1;
+        }
+        fermion::BpeTokenizer tok;
+        if (!tok.load(tpath)) { std::fprintf(stderr, "Failed to open tokenizer: %s\n", tpath.c_str()); return 1; }
+        std::string wrapped = raw_mode ? prompt : format_chat_prompt(prompt, thinking_effort);
+        auto oneshot_ids = tok.encode(wrapped);
+        std::printf("[Prompt] tokens=%zu%s\n", oneshot_ids.size(), raw_mode ? " (raw)" : "");
+        return 0;
+    }
+
+    if (wpath.empty()) wpath = find_asset(exe_dir, {"neutrino-2-server.weights"});
+    if (wpath.empty() || tpath.empty()) {
+        std::fprintf(stderr, "Could not locate weights or tokenizer.json. Pass --model <weights> --tokenizer <tokenizer.json>.\n");
+        return 1;
+    }
+
     auto t0 = std::chrono::steady_clock::now();
     fermion::WeightsFile wf;
     if (!wf.open(wpath)) { std::fprintf(stderr, "Failed to open weights: %s\n", wpath.c_str()); return 1; }
@@ -3393,10 +3249,6 @@ int main(int argc, char** argv) {
     if (!cli_mode && !serve_mode) {
         std::string wrapped = raw_mode ? prompt : format_chat_prompt(prompt, thinking_effort);
         oneshot_ids = tok.encode(wrapped);
-        if (tokenize_only) {
-            std::printf("[Prompt] tokens=%zu%s\n", oneshot_ids.size(), raw_mode ? " (raw)" : "");
-            return 0;
-        }
         int min_seq = static_cast<int>(oneshot_ids.size()) + max_tokens + DRAFT_MAX_STEPS + 16;
         if (max_seq < min_seq) max_seq = min_seq;
     }
