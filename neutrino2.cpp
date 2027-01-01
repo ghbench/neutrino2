@@ -3220,7 +3220,7 @@ int main(int argc, char** argv) {
     std::string wpath, tpath, dpath, prompt_file, host = "127.0.0.1";
     std::string prompt;
     bool has_prompt = false, raw_mode = false, profile = false, cli_mode = false, serve_mode = false, max_seq_set = false;
-    bool force_cpu = false, force_gpu = false, no_spec = false, kv_auto = false, tokenize_only = false;
+    bool force_cpu = false, force_gpu = false, no_spec = false, kv_auto = false, tokenize_only = false, dry_run = false;
     int num_threads = 0;
     int cpu_cache_mb = 1024;
     int max_tokens = -1;
@@ -3291,7 +3291,8 @@ int main(int argc, char** argv) {
                 "  --tokenize-only         Print prompt token count and exit\n"
                 "  --profile               Print stage timings (GPU)\n"
                 "  --debug                 Enable verbose HTTP/prompt/generation debug logs (--serve)\n"
-                "  --debug-log PATH        Write debug logs to file (implies --debug)\n",
+                "  --debug-log PATH        Write debug logs to file (implies --debug)\n"
+                "  --dry-run               Validate and print resolved config, then exit without loading weights\n",
                 argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
@@ -3323,6 +3324,7 @@ int main(int argc, char** argv) {
         else if (arg == "--prefix-cache-dir" && a + 1 < argc) prefix_cache_dir = argv[++a];
         else if (arg == "--debug") debug_log = true;
         else if (arg == "--debug-log" && a + 1 < argc) { debug_log_path = argv[++a]; debug_log = true; }
+        else if (arg == "--dry-run") dry_run = true;
         else if ((arg == "--temp" || arg == "--temperature") && a + 1 < argc) def_sp.temp = std::max(0.0f, static_cast<float>(std::atof(argv[++a])));
         else if (arg == "--top-p" && a + 1 < argc) def_sp.top_p = std::max(0.01f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
         else if (arg == "--min-p" && a + 1 < argc) def_sp.min_p = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
@@ -3339,7 +3341,11 @@ int main(int argc, char** argv) {
             if (kv == "auto") { kv_auto = true; }
             else if (kv == "q4" || kv == "n2kv4" || kv == "int4" || kv == "compact") { kv_mode = 1; kv_auto = false; }
             else if (kv == "q8" || kv == "int8" || kv == "balanced") { kv_mode = 2; kv_auto = false; }
-            else { kv_mode = 0; kv_auto = false; }
+            else if (kv == "fp16" || kv == "f16") { kv_mode = 0; kv_auto = false; }
+            else {
+                std::fprintf(stderr, "Unknown --kv-cache '%s'. Expected: fp16, f16, q8, int8, balanced, q4, n2kv4, int4, compact, or auto.\n", kv.c_str());
+                return 1;
+            }
         }
         else if (arg == "--prompt" && a + 1 < argc) { prompt = argv[++a]; has_prompt = true; }
         else if (arg == "--max-tokens" && a + 1 < argc) max_tokens = std::atoi(argv[++a]);
@@ -3361,16 +3367,35 @@ int main(int argc, char** argv) {
     if (dpath.empty() && pi < pos_args.size()) dpath = pos_args[pi++];
     if (no_spec) dpath.clear();
 
+    if (!cli_mode && !serve_mode && !has_prompt) cli_mode = true;
+    if (max_tokens < 0) max_tokens = (cli_mode || serve_mode) ? 512 : 128;
+    if (!max_seq_set && (cli_mode || serve_mode)) max_seq = 2048;
+
+    if (dry_run) {
+        const char* mode_s = serve_mode ? "serve" : (cli_mode ? "cli" : "oneshot");
+        const char* bk_s = force_cpu ? "cpu" : (force_gpu ? "cuda" : "auto");
+        const char* kv_s = kv_auto ? "auto" : ((kv_mode == 1) ? "q4" : ((kv_mode == 2) ? "q8" : "fp16"));
+        std::printf(
+            "[Config] mode=%s backend=%s kv=%s max_seq=%d max_tokens=%d prefill_chunk=%d draft=%s draft_k=%d draft_p_min=%.2f no_spec=%d temp=%.2f top_p=%.2f min_p=%.2f repeat_penalty=%.2f repeat_last_n=%d dry_mult=%.2f dry_base=%.2f dry_len=%d dry_last_n=%d think=%.2f think_budget=%d threads=%d cpu_cache_mb=%d host=%s port=%d serve_cache_mb=%d prefix_cache_dir=%s debug=%d debug_log=%s raw=%d profile=%d tokenize_only=%d prompt_file=%s\n",
+            mode_s, bk_s, kv_s, max_seq, max_tokens, prefill_chunk,
+            dpath.empty() ? "none" : dpath.c_str(), draft_k, draft_p_min, no_spec ? 1 : 0,
+            def_sp.temp, def_sp.top_p, def_sp.min_p, def_sp.repeat_penalty, def_sp.repeat_last_n,
+            def_sp.dry_multiplier, def_sp.dry_base, def_sp.dry_allowed_length, def_sp.dry_penalty_last_n,
+            thinking_effort, thinking_budget_arg, num_threads, cpu_cache_mb,
+            host.c_str(), port, serve_cache_mb,
+            prefix_cache_dir.empty() ? "none" : prefix_cache_dir.c_str(),
+            debug_log ? 1 : 0, debug_log_path.empty() ? "none" : debug_log_path.c_str(),
+            raw_mode ? 1 : 0, profile ? 1 : 0, tokenize_only ? 1 : 0,
+            prompt_file.empty() ? "none" : prompt_file.c_str());
+        return 0;
+    }
+
     if (wpath.empty()) wpath = find_asset(exe_dir, {"neutrino-2-server.weights"});
     if (tpath.empty()) tpath = find_asset(exe_dir, {"tokenizer.json"});
     if (wpath.empty() || tpath.empty()) {
         std::fprintf(stderr, "Could not locate weights or tokenizer.json. Pass --model <weights> --tokenizer <tokenizer.json>.\n");
         return 1;
     }
-
-    if (!cli_mode && !serve_mode && !has_prompt) cli_mode = true;
-    if (max_tokens < 0) max_tokens = (cli_mode || serve_mode) ? 512 : 128;
-    if (!max_seq_set && (cli_mode || serve_mode)) max_seq = 2048;
 
     if (!prompt_file.empty()) {
         std::FILE* pf = std::fopen(prompt_file.c_str(), "rb");
