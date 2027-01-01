@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -1074,6 +1075,19 @@ static float parse_thinking_effort(const std::string& raw) {
     return std::max(0.0f, std::min(0.99f, v));
 }
 
+static int parse_ctx_len(const std::string& raw) {
+    size_t a = 0, b = raw.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+    std::string s = raw.substr(a, b - a);
+    if (s.empty()) return 512;
+    bool is_k = (s.back() == 'k' || s.back() == 'K');
+    if (is_k) s.pop_back();
+    double v = std::atof(s.c_str());
+    int n = is_k ? static_cast<int>(std::llround(v * 1024.0)) : static_cast<int>(std::llround(v));
+    return std::max(256, n);
+}
+
 static std::string format_effort_str(float e) {
     if (e <= 0.0f) return "0";
     e = std::min(0.99f, e);
@@ -1974,6 +1988,21 @@ static std::vector<std::string> extract_stop_seqs(const nlohmann::json& j) {
     return out;
 }
 
+static int json_int_opt(const nlohmann::json& j, const char* key, int def) {
+    auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return def;
+    if (it->is_number_integer()) return it->get<int>();
+    if (it->is_number()) return static_cast<int>(it->get<double>());
+    return def;
+}
+
+static bool json_bool_opt(const nlohmann::json& j, const char* key, bool def) {
+    auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return def;
+    if (it->is_boolean()) return it->get<bool>();
+    return def;
+}
+
 static SampleParams parse_req_sample_params(const nlohmann::json& j, const SampleParams& def_sp) {
     SampleParams sp = def_sp;
     if (j.contains("temperature") && j["temperature"].is_number()) sp.temp = std::max(0.0f, j["temperature"].get<float>());
@@ -2008,11 +2037,22 @@ static std::string extract_msg_text(const nlohmann::json& m) {
 static bool detect_tool_call_seq_loop(const std::vector<std::pair<std::string, std::string>>& seq) {
     size_t n = seq.size();
     if (n >= 3 && seq[n - 1] == seq[n - 2] && seq[n - 2] == seq[n - 3]) return true;
-    if (n >= 6 &&
-        seq[n - 1] == seq[n - 3] && seq[n - 3] == seq[n - 5] &&
-        seq[n - 2] == seq[n - 4] && seq[n - 4] == seq[n - 6] &&
-        seq[n - 1] != seq[n - 2]) {
-        return true;
+    for (size_t p = 2; p <= 6; ++p) {
+        if (n >= 2 * p) {
+            bool cyc = true;
+            for (size_t i = 0; i < p; ++i) {
+                if (seq[n - 1 - i] != seq[n - 1 - p - i]) { cyc = false; break; }
+            }
+            if (cyc) return true;
+        }
+    }
+    if (n >= 4) {
+        size_t win = std::min(n, static_cast<size_t>(8));
+        int cnt = 0;
+        for (size_t i = n - win; i < n; ++i) {
+            if (seq[i] == seq[n - 1]) ++cnt;
+        }
+        if (cnt >= 4) return true;
     }
     return false;
 }
@@ -2331,17 +2371,19 @@ struct ServeTurnParser {
     std::string stop_pending;
     bool stopped_by_seq = false;
     bool stopped_by_loop = false;
+    uint64_t req_id_num = 0;
     std::function<bool(const std::string&)> on_text;
     std::function<bool(const std::string&)> on_reasoning;
     std::function<bool(int, const ParsedToolCall&)> on_tool_call;
 
     void init(bool is_raw, bool tools_on, SecState init_state, const std::string& init_tool_name,
-              const std::vector<std::string>& stops) {
+              const std::vector<std::string>& stops, uint64_t req_num = 0) {
         raw_mode = is_raw;
         allow_tools = tools_on;
         state = init_state;
         pending_tool_name = init_tool_name;
         stop_seqs = stops;
+        req_id_num = req_num;
         max_stop_len = 0;
         for (const auto& s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
     }
@@ -2401,7 +2443,10 @@ struct ServeTurnParser {
         std::string nm, args_str;
         if (repair_tool_call_json(tool_buf, pending_tool_name, nm, args_str)) {
             int idx = static_cast<int>(tool_calls.size());
-            ParsedToolCall tc{"call_n2_" + std::to_string(idx + 1), nm, args_str};
+            std::string call_id = (req_id_num > 0)
+                ? ("call_n2_" + std::to_string(req_id_num) + "_" + std::to_string(idx + 1))
+                : ("call_n2_" + std::to_string(idx + 1));
+            ParsedToolCall tc{call_id, nm, args_str};
             tool_calls.push_back(tc);
             call_seq.emplace_back(nm, args_str);
             tool_buf.clear();
@@ -2461,7 +2506,10 @@ struct ServeTurnParser {
             else if (state == SEC_TOOL_TEXT && !tool_buf.empty()) {
                 nlohmann::json args = {{"input", tool_buf}};
                 int idx = static_cast<int>(tool_calls.size());
-                ParsedToolCall tc{"call_n2_" + std::to_string(idx + 1), pending_tool_name.empty() ? "tool" : pending_tool_name, args.dump()};
+                std::string call_id = (req_id_num > 0)
+                    ? ("call_n2_" + std::to_string(req_id_num) + "_" + std::to_string(idx + 1))
+                    : ("call_n2_" + std::to_string(idx + 1));
+                ParsedToolCall tc{call_id, pending_tool_name.empty() ? "tool" : pending_tool_name, args.dump()};
                 tool_calls.push_back(tc);
                 call_seq.emplace_back(tc.name, tc.arguments);
                 tool_buf.clear();
@@ -2542,6 +2590,189 @@ struct ServePrefixCache {
     int kv_mode = 0;
     bool use_draft = false;
     std::vector<Entry> entries;
+    std::vector<int> rb_toks;
+    std::vector<uint8_t> rb_blob;
+
+    void clear_rollback() {
+        rb_toks.clear();
+        std::vector<uint8_t>().swap(rb_blob);
+    }
+
+    size_t calc_local_bytes(int n_toks, bool gpu_backend) const {
+        size_t sz = 0;
+        for (int p = 0; p < 48; ++p) {
+            if (!is_local_cache_pass(p)) continue;
+            sz += 2ull * kv_pass_main_bytes(n_toks, p);
+            sz += 2ull * kv_pass_sc_bytes(n_toks, p);
+        }
+        sz += 2ull * (48ull * KV_DIM * 4 * sizeof(float));
+        sz += 2ull * (48ull * HIDDEN * 4 * sizeof(float));
+        if (use_draft) {
+            size_t esz = gpu_backend ? sizeof(uint16_t) : sizeof(float);
+            for (int li = 0; li < DRAFT_LAYERS; ++li) {
+                int dcnt = std::min(n_toks, DRAFT_WIN[li]);
+                sz += 2ull * static_cast<size_t>(dcnt) * KV_DIM * esz;
+                sz += DRAFT_WIN[li];
+            }
+            sz += 4ull * HIDDEN * sizeof(float);
+            sz += static_cast<size_t>(HIDDEN) * sizeof(float);
+        }
+        return sz;
+    }
+
+    void save_local_rollback(
+        const std::vector<int>& toks, bool use_gpu,
+        cuda_dyn::CudaCtx& cu, GpuState& st, GpuDraft& gd, n2_cpu::CpuEngine& cpu_eng
+    ) {
+        if (toks.empty()) return;
+        int n_toks = static_cast<int>(toks.size());
+        rb_toks = toks;
+        rb_blob.resize(calc_local_bytes(n_toks, use_gpu));
+        uint8_t* dst = rb_blob.data();
+        auto put_mem = [&](const void* src, size_t n) {
+            if (n > 0) { std::memcpy(dst, src, n); dst += n; }
+        };
+        if (use_gpu) {
+            for (int p = 0; p < 48; ++p) {
+                if (!is_local_cache_pass(p)) continue;
+                size_t mb = kv_pass_main_bytes(n_toks, p);
+                size_t sb = kv_pass_sc_bytes(n_toks, p);
+                cu.d2h_async(dst, st.k_cache[p], mb); dst += mb;
+                cu.d2h_async(dst, st.v_cache[p], mb); dst += mb;
+                if (sb > 0) {
+                    cu.d2h_async(dst, st.k_scale[p], sb); dst += sb;
+                    cu.d2h_async(dst, st.v_scale[p], sb); dst += sb;
+                }
+            }
+            cu.d2h_async(dst, st.conv_k, st.conv_kv_sz); dst += st.conv_kv_sz;
+            cu.d2h_async(dst, st.conv_v, st.conv_kv_sz); dst += st.conv_kv_sz;
+            cu.d2h_async(dst, st.conv_pa, st.conv_h_sz); dst += st.conv_h_sz;
+            cu.d2h_async(dst, st.conv_pm, st.conv_h_sz); dst += st.conv_h_sz;
+            if (use_draft) {
+                for (int li = 0; li < DRAFT_LAYERS; ++li) {
+                    int dcnt = std::min(n_toks, DRAFT_WIN[li]);
+                    size_t kb = static_cast<size_t>(dcnt) * KV_DIM * sizeof(uint16_t);
+                    cu.d2h_async(dst, gd.ck[li], kb); dst += kb;
+                    cu.d2h_async(dst, gd.cv[li], kb); dst += kb;
+                    cu.d2h_async(dst, gd.valid[li], DRAFT_WIN[li]); dst += DRAFT_WIN[li];
+                }
+                cu.d2h_async(dst, gd.last_tap, 4ull * HIDDEN * sizeof(float)); dst += 4ull * HIDDEN * sizeof(float);
+                cu.d2h_async(dst, gd.a_prev, static_cast<size_t>(HIDDEN) * sizeof(float)); dst += static_cast<size_t>(HIDDEN) * sizeof(float);
+            }
+            cu.sync();
+        } else {
+            for (int p = 0; p < 48; ++p) {
+                if (!is_local_cache_pass(p)) continue;
+                size_t tok_off = cpu_eng.st.pass_tok_off[p];
+                size_t mb = kv_pass_main_bytes(n_toks, p);
+                size_t sb = kv_pass_sc_bytes(n_toks, p);
+                if (kv_mode == 1) {
+                    put_mem(cpu_eng.st.k_q4.data() + tok_off * (KV_DIM / 2), mb);
+                    put_mem(cpu_eng.st.v_q4.data() + tok_off * (KV_DIM / 2), mb);
+                    put_mem(cpu_eng.st.k_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                    put_mem(cpu_eng.st.v_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                } else if (kv_mode == 2) {
+                    put_mem(cpu_eng.st.k_q8.data() + tok_off * KV_DIM, mb);
+                    put_mem(cpu_eng.st.v_q8.data() + tok_off * KV_DIM, mb);
+                    put_mem(cpu_eng.st.k_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                    put_mem(cpu_eng.st.v_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                } else {
+                    put_mem(cpu_eng.st.k_f16.data() + tok_off * KV_DIM, mb);
+                    put_mem(cpu_eng.st.v_f16.data() + tok_off * KV_DIM, mb);
+                }
+            }
+            put_mem(cpu_eng.st.conv_k.data(), cpu_eng.st.conv_k.size() * sizeof(float));
+            put_mem(cpu_eng.st.conv_v.data(), cpu_eng.st.conv_v.size() * sizeof(float));
+            put_mem(cpu_eng.st.conv_pa.data(), cpu_eng.st.conv_pa.size() * sizeof(float));
+            put_mem(cpu_eng.st.conv_pm.data(), cpu_eng.st.conv_pm.size() * sizeof(float));
+            if (use_draft) {
+                for (int li = 0; li < DRAFT_LAYERS; ++li) {
+                    int dcnt = std::min(n_toks, DRAFT_WIN[li]);
+                    size_t kb = static_cast<size_t>(dcnt) * KV_DIM * sizeof(float);
+                    put_mem(cpu_eng.draft.ck[li].data(), kb);
+                    put_mem(cpu_eng.draft.cv[li].data(), kb);
+                    put_mem(cpu_eng.draft.ctx_valid[li].data(), DRAFT_WIN[li]);
+                }
+                put_mem(cpu_eng.draft.last_tap.data(), 4ull * HIDDEN * sizeof(float));
+                put_mem(cpu_eng.draft.a_prev.data(), static_cast<size_t>(HIDDEN) * sizeof(float));
+            }
+        }
+    }
+
+    void restore_local_rollback(
+        int n_toks, bool use_gpu,
+        cuda_dyn::CudaCtx& cu, GpuState& st, GpuDraft& gd, n2_cpu::CpuEngine& cpu_eng
+    ) const {
+        const uint8_t* src = rb_blob.data();
+        auto get_mem = [&](void* dst, size_t n) {
+            if (n > 0) { std::memcpy(dst, src, n); src += n; }
+        };
+        if (use_gpu) {
+            for (int p = 0; p < 48; ++p) {
+                if (!is_local_cache_pass(p)) continue;
+                size_t mb = kv_pass_main_bytes(n_toks, p);
+                size_t sb = kv_pass_sc_bytes(n_toks, p);
+                cu.h2d_async(st.k_cache[p], src, mb); src += mb;
+                cu.h2d_async(st.v_cache[p], src, mb); src += mb;
+                if (sb > 0) {
+                    cu.h2d_async(st.k_scale[p], src, sb); src += sb;
+                    cu.h2d_async(st.v_scale[p], src, sb); src += sb;
+                }
+            }
+            cu.h2d_async(st.conv_k, src, st.conv_kv_sz); src += st.conv_kv_sz;
+            cu.h2d_async(st.conv_v, src, st.conv_kv_sz); src += st.conv_kv_sz;
+            cu.h2d_async(st.conv_pa, src, st.conv_h_sz); src += st.conv_h_sz;
+            cu.h2d_async(st.conv_pm, src, st.conv_h_sz); src += st.conv_h_sz;
+            if (use_draft) {
+                for (int li = 0; li < DRAFT_LAYERS; ++li) {
+                    int dcnt = std::min(n_toks, DRAFT_WIN[li]);
+                    size_t kb = static_cast<size_t>(dcnt) * KV_DIM * sizeof(uint16_t);
+                    cu.h2d_async(gd.ck[li], src, kb); src += kb;
+                    cu.h2d_async(gd.cv[li], src, kb); src += kb;
+                    cu.h2d_async(gd.valid[li], src, DRAFT_WIN[li]); src += DRAFT_WIN[li];
+                }
+                cu.h2d_async(gd.last_tap, src, 4ull * HIDDEN * sizeof(float)); src += 4ull * HIDDEN * sizeof(float);
+                cu.h2d_async(gd.a_prev, src, static_cast<size_t>(HIDDEN) * sizeof(float)); src += static_cast<size_t>(HIDDEN) * sizeof(float);
+            }
+            cu.sync();
+        } else {
+            for (int p = 0; p < 48; ++p) {
+                if (!is_local_cache_pass(p)) continue;
+                size_t tok_off = cpu_eng.st.pass_tok_off[p];
+                size_t mb = kv_pass_main_bytes(n_toks, p);
+                size_t sb = kv_pass_sc_bytes(n_toks, p);
+                if (kv_mode == 1) {
+                    get_mem(cpu_eng.st.k_q4.data() + tok_off * (KV_DIM / 2), mb);
+                    get_mem(cpu_eng.st.v_q4.data() + tok_off * (KV_DIM / 2), mb);
+                    get_mem(cpu_eng.st.k_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                    get_mem(cpu_eng.st.v_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                } else if (kv_mode == 2) {
+                    get_mem(cpu_eng.st.k_q8.data() + tok_off * KV_DIM, mb);
+                    get_mem(cpu_eng.st.v_q8.data() + tok_off * KV_DIM, mb);
+                    get_mem(cpu_eng.st.k_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                    get_mem(cpu_eng.st.v_sc.data() + tok_off * N_KV_HEADS * 4, sb);
+                } else {
+                    get_mem(cpu_eng.st.k_f16.data() + tok_off * KV_DIM, mb);
+                    get_mem(cpu_eng.st.v_f16.data() + tok_off * KV_DIM, mb);
+                }
+            }
+            get_mem(cpu_eng.st.conv_k.data(), cpu_eng.st.conv_k.size() * sizeof(float));
+            get_mem(cpu_eng.st.conv_v.data(), cpu_eng.st.conv_v.size() * sizeof(float));
+            get_mem(cpu_eng.st.conv_pa.data(), cpu_eng.st.conv_pa.size() * sizeof(float));
+            get_mem(cpu_eng.st.conv_pm.data(), cpu_eng.st.conv_pm.size() * sizeof(float));
+            if (use_draft) {
+                for (int li = 0; li < DRAFT_LAYERS; ++li) {
+                    int dcnt = std::min(n_toks, DRAFT_WIN[li]);
+                    size_t kb = static_cast<size_t>(dcnt) * KV_DIM * sizeof(float);
+                    get_mem(cpu_eng.draft.ck[li].data(), kb);
+                    get_mem(cpu_eng.draft.cv[li].data(), kb);
+                    get_mem(cpu_eng.draft.ctx_valid[li].data(), DRAFT_WIN[li]);
+                }
+                get_mem(cpu_eng.draft.last_tap.data(), 4ull * HIDDEN * sizeof(float));
+                get_mem(cpu_eng.draft.a_prev.data(), static_cast<size_t>(HIDDEN) * sizeof(float));
+            }
+        }
+    }
 
     void init(int cache_mb, const std::string& dir, int kv_m, bool draft_on) {
         max_ram_bytes = (cache_mb > 0) ? (static_cast<size_t>(cache_mb) * 1048576ull) : 0;
@@ -2551,6 +2782,7 @@ struct ServePrefixCache {
         use_draft = draft_on;
         ram_used = 0;
         entries.clear();
+        clear_rollback();
     }
 
     size_t kv_pass_main_bytes(int n_toks, int p) const {
@@ -2827,6 +3059,15 @@ struct ServePrefixCache {
                 return;
             }
         }
+        // Prune superseded strict-prefix entries on the same conversation lineage
+        for (size_t i = entries.size(); i > 0; --i) {
+            auto& e = entries[i - 1];
+            if (e.toks.size() < toks.size() && std::equal(e.toks.begin(), e.toks.end(), toks.begin())) {
+                ram_used -= e.ram_bytes;
+                if (e.on_disk && !e.disk_path.empty()) std::remove(e.disk_path.c_str());
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            }
+        }
         Entry ne;
         ne.toks = toks;
         ne.hash64 = h;
@@ -2849,13 +3090,27 @@ struct ServePrefixCache {
     int find_and_restore(
         const std::vector<int>& p_ids, bool use_gpu,
         cuda_dyn::CudaCtx& cu, GpuState& st, GpuDraft& gd, n2_cpu::CpuEngine& cpu_eng,
-        std::vector<int>& srv_cached_toks, bool& from_disk_out
+        std::vector<int>& srv_cached_toks, bool& from_disk_out, bool& from_rollback_out, bool keep_rollback = false
     ) {
         from_disk_out = false;
+        from_rollback_out = false;
         if (!srv_cached_toks.empty() && p_ids.size() > srv_cached_toks.size() &&
             std::equal(srv_cached_toks.begin(), srv_cached_toks.end(), p_ids.begin())) {
+            if (!keep_rollback && !rb_toks.empty()) clear_rollback();
             return static_cast<int>(srv_cached_toks.size());
         }
+        if (!rb_toks.empty() &&
+            srv_cached_toks.size() >= rb_toks.size() &&
+            std::equal(rb_toks.begin(), rb_toks.end(), srv_cached_toks.begin()) &&
+            p_ids.size() > rb_toks.size() &&
+            std::equal(rb_toks.begin(), rb_toks.end(), p_ids.begin())) {
+            restore_local_rollback(static_cast<int>(rb_toks.size()), use_gpu, cu, st, gd, cpu_eng);
+            srv_cached_toks = rb_toks;
+            from_rollback_out = true;
+            if (!keep_rollback) clear_rollback();
+            return static_cast<int>(srv_cached_toks.size());
+        }
+        if (!rb_toks.empty()) clear_rollback();
         size_t best_idx = static_cast<size_t>(-1);
         size_t best_len = 0;
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -2965,7 +3220,7 @@ int main(int argc, char** argv) {
     std::string wpath, tpath, dpath, prompt_file, host = "127.0.0.1";
     std::string prompt;
     bool has_prompt = false, raw_mode = false, profile = false, cli_mode = false, serve_mode = false, max_seq_set = false;
-    bool force_cpu = false, tokenize_only = false;
+    bool force_cpu = false, force_gpu = false, no_spec = false, kv_auto = false, tokenize_only = false;
     int num_threads = 0;
     int cpu_cache_mb = 1024;
     int max_tokens = -1;
@@ -2977,6 +3232,8 @@ int main(int argc, char** argv) {
     int port = 8080;
     int serve_cache_mb = 512;
     std::string prefix_cache_dir;
+    bool debug_log = false;
+    std::string debug_log_path;
     float thinking_effort = 0.0f;
     int thinking_budget_arg = -1; // -1 = auto, 0 = unlimited
     int kv_mode = 0; // 0=fp16, 1=q4, 2=q8
@@ -2985,28 +3242,35 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos_args;
     for (int a = 1; a < argc; ++a) {
         std::string arg = argv[a];
+        if (a == 1 && arg == "serve") { serve_mode = true; continue; }
+        if (a == 1 && arg == "chat") { cli_mode = true; continue; }
         if (arg == "-h" || arg == "--help") {
             std::printf(
                 "Usage:\n"
                 "  %s                              Start interactive CLI (GPU default, auto CPU fallback)\n"
-                "  %s --cli                        Interactive multi-turn CLI chat\n"
-                "  %s --serve [--host H] [--port P]  OpenAI-compatible HTTP server\n"
+                "  %s --cli | chat                 Interactive multi-turn CLI chat\n"
+                "  %s --serve | serve [--host H] [--port P]  OpenAI-compatible HTTP server\n"
                 "  %s <weights> <tokenizer> [prompt] [max_tokens] [draft.weights] [options]\n\n"
                 "Options:\n"
-                "  --cpu                   Force CPU backend (skip CUDA probing)\n"
+                "  --backend MODE          Execution backend: auto (default), cuda|gpu|native, or cpu\n"
+                "  --cpu                   Alias for --backend cpu (skip CUDA probing)\n"
                 "  --cpu-cache-mb N        CPU hot-expert int8 cache MiB (default: 1024, 0=off)\n"
                 "  --threads N             OpenMP thread count for CPU backend\n"
                 "  --model PATH            Path to neutrino-2-server.weights\n"
                 "  --tokenizer PATH        Path to tokenizer.json\n"
                 "  --draft PATH            Path to neutrino-2-draft-server.weights\n"
+                "  --no-spec               Disable speculative decoding (do not load draft even if provided)\n"
                 "  --prompt TEXT           One-shot prompt\n"
                 "  --prompt-file PATH      Read one-shot prompt from file\n"
                 "  --max-tokens N          Max tokens to generate (default: 128 one-shot, 512 cli/serve)\n"
-                "  --max-seq N             Max sequence context (default: 512 one-shot, 2048 cli/serve)\n"
+                "  --max-seq N             Max sequence context (supports k/K suffix, e.g. 16k, 128k)\n"
+                "  --max-context N         Alias for --max-seq\n"
+                "  --ctx N                 Alias for --max-seq\n"
                 "  --prefill-chunk N       Prefill batch size 1..1024 (default: auto)\n"
                 "  --draft-k N             Speculative draft steps (default: 4)\n"
                 "  --draft-p-min F         Draft confidence early-stop threshold (default: 0.4, 0=off)\n"
                 "  --temp F                Sampling temperature (default: 0 = greedy)\n"
+                "  --temperature F         Alias for --temp\n"
                 "  --top-p F               Nucleus top-p (default: 0.95)\n"
                 "  --min-p F               Min-p threshold (default: 0.05)\n"
                 "  --repeat-penalty F      Repetition penalty (default: 1.0 = off)\n"
@@ -3019,16 +3283,30 @@ int main(int argc, char** argv) {
                 "  --effort VAL            Alias for --thinking\n"
                 "  --reasoning-effort VAL  Alias for --thinking\n"
                 "  --thinking-budget N     Max thinking tokens (default: auto from effort, 0=unlimited)\n"
-                "  --kv-cache MODE         KV cache precision (GPU & CPU): fp16 (default), q8, or q4 (n2kv4 4-bit)\n"
+                "  --kv-cache MODE         KV cache precision (GPU & CPU): fp16 (default), q8|balanced, q4|n2kv4|compact, or auto\n"
+                "  --kv MODE               Alias for --kv-cache\n"
                 "  --serve-cache-mb N      Server host-RAM LRU prefix KV cache MiB (default: 512, 0=off)\n"
                 "  --prefix-cache-dir PATH Optional directory for disk-spilled prefix KV cache entries\n"
                 "  --raw                   Do not wrap prompt in chat template\n"
                 "  --tokenize-only         Print prompt token count and exit\n"
-                "  --profile               Print stage timings (GPU)\n",
+                "  --profile               Print stage timings (GPU)\n"
+                "  --debug                 Enable verbose HTTP/prompt/generation debug logs (--serve)\n"
+                "  --debug-log PATH        Write debug logs to file (implies --debug)\n",
                 argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
-        else if (arg == "--cpu") force_cpu = true;
+        else if (arg == "--backend" && a + 1 < argc) {
+            std::string bk = to_lower_str(argv[++a]);
+            if (bk == "cpu") { force_cpu = true; force_gpu = false; }
+            else if (bk == "cuda" || bk == "gpu" || bk == "native") { force_cpu = false; force_gpu = true; }
+            else if (bk == "auto") { force_cpu = false; force_gpu = false; }
+            else {
+                std::fprintf(stderr, "Unknown --backend '%s'. Expected: auto, cuda, gpu, native, or cpu.\n", bk.c_str());
+                return 1;
+            }
+        }
+        else if (arg == "--cpu") { force_cpu = true; force_gpu = false; }
+        else if (arg == "--no-spec") no_spec = true;
         else if (arg == "--cpu-cache-mb" && a + 1 < argc) cpu_cache_mb = std::max(0, std::atoi(argv[++a]));
         else if (arg == "--threads" && a + 1 < argc) num_threads = std::max(1, std::atoi(argv[++a]));
         else if (arg == "--tokenize-only") tokenize_only = true;
@@ -3043,7 +3321,9 @@ int main(int argc, char** argv) {
         else if (arg == "--port" && a + 1 < argc) port = std::atoi(argv[++a]);
         else if (arg == "--serve-cache-mb" && a + 1 < argc) serve_cache_mb = std::max(0, std::atoi(argv[++a]));
         else if (arg == "--prefix-cache-dir" && a + 1 < argc) prefix_cache_dir = argv[++a];
-        else if (arg == "--temp" && a + 1 < argc) def_sp.temp = std::max(0.0f, static_cast<float>(std::atof(argv[++a])));
+        else if (arg == "--debug") debug_log = true;
+        else if (arg == "--debug-log" && a + 1 < argc) { debug_log_path = argv[++a]; debug_log = true; }
+        else if ((arg == "--temp" || arg == "--temperature") && a + 1 < argc) def_sp.temp = std::max(0.0f, static_cast<float>(std::atof(argv[++a])));
         else if (arg == "--top-p" && a + 1 < argc) def_sp.top_p = std::max(0.01f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
         else if (arg == "--min-p" && a + 1 < argc) def_sp.min_p = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
         else if (arg == "--repeat-penalty" && a + 1 < argc) def_sp.repeat_penalty = std::max(0.1f, static_cast<float>(std::atof(argv[++a])));
@@ -3054,18 +3334,19 @@ int main(int argc, char** argv) {
         else if (arg == "--dry-last-n" && a + 1 < argc) def_sp.dry_penalty_last_n = std::max(0, std::atoi(argv[++a]));
         else if ((arg == "--thinking" || arg == "--effort" || arg == "--reasoning-effort") && a + 1 < argc) thinking_effort = parse_thinking_effort(argv[++a]);
         else if (arg == "--thinking-budget" && a + 1 < argc) thinking_budget_arg = std::max(0, std::atoi(argv[++a]));
-        else if (arg == "--kv-cache" && a + 1 < argc) {
-            std::string kv = argv[++a];
-            if (kv == "q4" || kv == "n2kv4" || kv == "int4") kv_mode = 1;
-            else if (kv == "q8" || kv == "int8") kv_mode = 2;
-            else kv_mode = 0;
+        else if ((arg == "--kv-cache" || arg == "--kv") && a + 1 < argc) {
+            std::string kv = to_lower_str(argv[++a]);
+            if (kv == "auto") { kv_auto = true; }
+            else if (kv == "q4" || kv == "n2kv4" || kv == "int4" || kv == "compact") { kv_mode = 1; kv_auto = false; }
+            else if (kv == "q8" || kv == "int8" || kv == "balanced") { kv_mode = 2; kv_auto = false; }
+            else { kv_mode = 0; kv_auto = false; }
         }
         else if (arg == "--prompt" && a + 1 < argc) { prompt = argv[++a]; has_prompt = true; }
         else if (arg == "--max-tokens" && a + 1 < argc) max_tokens = std::atoi(argv[++a]);
         else if (arg == "--draft-k" && a + 1 < argc) draft_k = std::max(1, std::min(DRAFT_MAX_STEPS, std::atoi(argv[++a])));
         else if (arg == "--draft-p-min" && a + 1 < argc) draft_p_min = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++a]))));
         else if (arg == "--prefill-chunk" && a + 1 < argc) { prefill_chunk = std::max(1, std::min(1024, std::atoi(argv[++a]))); prefill_chunk_set = true; }
-        else if (arg == "--max-seq" && a + 1 < argc) { max_seq = std::max(256, std::atoi(argv[++a])); max_seq_set = true; }
+        else if ((arg == "--max-seq" || arg == "--max-context" || arg == "--ctx") && a + 1 < argc) { max_seq = parse_ctx_len(argv[++a]); max_seq_set = true; }
         else if (arg == "--prompt-file" && a + 1 < argc) { prompt_file = argv[++a]; has_prompt = true; }
         else pos_args.push_back(arg);
     }
@@ -3078,6 +3359,7 @@ int main(int argc, char** argv) {
     if (!has_prompt && pi < pos_args.size()) { prompt = pos_args[pi++]; has_prompt = true; }
     if (max_tokens < 0 && pi < pos_args.size()) max_tokens = std::atoi(pos_args[pi++].c_str());
     if (dpath.empty() && pi < pos_args.size()) dpath = pos_args[pi++];
+    if (no_spec) dpath.clear();
 
     if (wpath.empty()) wpath = find_asset(exe_dir, {"neutrino-2-server.weights"});
     if (tpath.empty()) tpath = find_asset(exe_dir, {"tokenizer.json"});
@@ -3167,6 +3449,22 @@ int main(int argc, char** argv) {
         if (!prefill_chunk_set && mi1.first > 1800ull * 1048576) prefill_chunk = 1024;
         else if (!prefill_chunk_set && mi1.first > 1500ull * 1048576) prefill_chunk = 512;
 
+        if (kv_auto) {
+            auto est_need = [&](int m) -> size_t {
+                size_t kv_pair_b = (m == 1) ? static_cast<size_t>(KV_DIM + N_KV_HEADS * 16) :
+                                   ((m == 2) ? static_cast<size_t>(2 * KV_DIM + N_KV_HEADS * 16) :
+                                               static_cast<size_t>(4 * KV_DIM));
+                return (40ull * SLIDING_WINDOW + 8ull * max_seq) * kv_pair_b +
+                       256ull * 1048576 + (!dpath.empty() ? 350ull * 1048576 : 0);
+            };
+            if (mi1.first >= est_need(0) + 128ull * 1048576) kv_mode = 0;
+            else if (mi1.first >= est_need(2) + 128ull * 1048576) kv_mode = 2;
+            else kv_mode = 1;
+            const char* kvs = (kv_mode == 1) ? "q4" : ((kv_mode == 2) ? "q8" : "fp16");
+            std::printf("[KV] auto selected %s (free=%.1f MiB, max_seq=%d)\n", kvs, mi1.first / 1048576.0, max_seq);
+            std::fflush(stdout);
+        }
+
         if (!dpath.empty()) {
             if (!df.open(dpath)) {
                 std::fprintf(stderr, "[Draft] Warning: failed to open %s\n", dpath.c_str());
@@ -3209,7 +3507,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (force_gpu && !use_gpu) {
+        std::fprintf(stderr, "[Backend] Error: --backend cuda/gpu/native requested, but CUDA initialization/allocation failed.\n");
+        return 1;
+    }
+
     if (!use_gpu) {
+        if (kv_auto) {
+            kv_mode = (max_seq >= 8192) ? 1 : 2;
+            std::printf("[KV] auto selected %s (backend=cpu, max_seq=%d)\n", kv_mode == 1 ? "q4" : "q8", max_seq);
+            std::fflush(stdout);
+        }
 #ifdef _OPENMP
         if (num_threads > 0) omp_set_num_threads(num_threads);
         int active_threads = omp_get_max_threads();
@@ -3978,18 +4286,62 @@ int main(int argc, char** argv) {
             sock_close(srv);
             return 1;
         }
+        FILE* dbg_fp = nullptr;
+        if (!debug_log_path.empty()) {
+            size_t slash = debug_log_path.find_last_of("/\\");
+            if (slash != std::string::npos && slash > 0) {
+                std::string pdir = debug_log_path.substr(0, slash);
+#ifdef _WIN32
+                _mkdir(pdir.c_str());
+#else
+                mkdir(pdir.c_str(), 0755);
+#endif
+            }
+            dbg_fp = std::fopen(debug_log_path.c_str(), "ab");
+            if (!dbg_fp) {
+                std::fprintf(stderr, "[Server] WARNING: failed to open --debug-log '%s'\n", debug_log_path.c_str());
+            }
+        }
+        auto dbg_log = [&](const char* tag, const std::string& msg) {
+            if (!debug_log) return;
+            std::time_t now = std::time(nullptr);
+            std::tm tmv{};
+#ifdef _WIN32
+            localtime_s(&tmv, &now);
+#else
+            localtime_r(&now, &tmv);
+#endif
+            char ts[32];
+            std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+            std::fprintf(stdout, "[DEBUG %s %s] %s\n", ts, tag, msg.c_str());
+            std::fflush(stdout);
+            if (dbg_fp) {
+                std::fprintf(dbg_fp, "[DEBUG %s %s] %s\n", ts, tag, msg.c_str());
+                std::fflush(dbg_fp);
+            }
+        };
+
         ServePrefixCache pcache;
         pcache.init(serve_cache_mb, prefix_cache_dir, kv_mode, use_draft);
-        std::printf("[Server] OpenAI-compatible API listening on http://%s:%d/v1 (prefix_cache=%d MiB%s%s)\n",
+        char srv_banner[512];
+        std::snprintf(srv_banner, sizeof(srv_banner),
+            "[Server] OpenAI-compatible API listening on http://%s:%d/v1 (prefix_cache=%d MiB%s%s%s%s)\n",
             host.c_str(), port, serve_cache_mb,
             prefix_cache_dir.empty() ? "" : ", disk=",
-            prefix_cache_dir.empty() ? "" : prefix_cache_dir.c_str());
+            prefix_cache_dir.empty() ? "" : prefix_cache_dir.c_str(),
+            debug_log ? ", debug=on" : "",
+            debug_log_path.empty() ? "" : (", debug_log=" + debug_log_path).c_str());
+        std::fputs(srv_banner, stdout);
         std::fflush(stdout);
+        if (dbg_fp) {
+            std::fputs(srv_banner, dbg_fp);
+            std::fflush(dbg_fp);
+        }
 
         std::vector<int> srv_cached_toks;
         uint64_t req_seq = 0;
 
-        auto make_timings = [](int new_prompt_n, int cached_prefix, double pf_s, int gen_count, double dc_s, bool draft_on, int sp_dr, int sp_ac, bool from_disk) {
+        auto make_timings = [](int new_prompt_n, int cached_prefix, double pf_s, int gen_count, double dc_s, bool draft_on, int sp_dr, int sp_ac, bool from_disk, bool from_rollback = false) {
             double pf_ms = pf_s * 1000.0, dc_ms = dc_s * 1000.0;
             nlohmann::json tj = {
                 {"prompt_n", new_prompt_n}, {"prompt_cached_n", cached_prefix}, {"prompt_ms", pf_ms},
@@ -3999,12 +4351,13 @@ int main(int argc, char** argv) {
                 {"total_ms", pf_ms + dc_ms}
             };
             if (from_disk) tj["cache_from_disk"] = true;
+            if (from_rollback) tj["cache_from_rollback"] = true;
             if (draft_on) { tj["spec_drafted"] = sp_dr; tj["spec_accepted"] = sp_ac; }
             return tj;
         };
 
-        auto restore_prefix_for_req = [&](const std::vector<int>& p_ids, bool& from_disk_out) -> int {
-            int hit = pcache.find_and_restore(p_ids, use_gpu, cu, st, gd, cpu_eng, srv_cached_toks, from_disk_out);
+        auto restore_prefix_for_req = [&](const std::vector<int>& p_ids, bool& from_disk_out, bool& from_rollback_out, bool keep_rollback = false) -> int {
+            int hit = pcache.find_and_restore(p_ids, use_gpu, cu, st, gd, cpu_eng, srv_cached_toks, from_disk_out, from_rollback_out, keep_rollback);
             if (hit > 0) return hit;
             if (hit == -1) {
                 reset_state();
@@ -4030,15 +4383,26 @@ int main(int argc, char** argv) {
         };
 
         auto log_http = [&](const char* ep, int prompt_sz, int cached_prefix, int new_prompt_n, double pf_s,
-                            int gen_count, double dc_s, int sp_dr, int sp_ac, int n_tc, bool from_disk) {
-            std::printf("[HTTP %s] prompt=%d (cached=%d%s, new=%d, %.0f ms, %.1f tok/s) gen=%d (%.0f ms, %.1f tok/s)",
-                ep, prompt_sz, cached_prefix, from_disk ? "/disk" : "", new_prompt_n,
+                            int gen_count, double dc_s, int sp_dr, int sp_ac, int n_tc, bool from_disk, bool from_rollback = false) {
+            char line[512];
+            const char* ctag = from_disk ? "/disk" : (from_rollback ? "/rollback" : "");
+            int n = std::snprintf(line, sizeof(line),
+                "[HTTP %s] prompt=%d (cached=%d%s, new=%d, %.0f ms, %.1f tok/s) gen=%d (%.0f ms, %.1f tok/s)",
+                ep, prompt_sz, cached_prefix, ctag, new_prompt_n,
                 pf_s * 1000.0, new_prompt_n / std::max(1e-6, pf_s),
                 gen_count, dc_s * 1000.0, gen_count / std::max(1e-6, dc_s));
-            if (use_draft && sp_dr > 0) std::printf(" spec=%.0f%% (%d/%d)", 100.0 * sp_ac / sp_dr, sp_ac, sp_dr);
-            if (n_tc > 0) std::printf(" tools=%d", n_tc);
-            std::printf(" total=%.0f ms\n", (pf_s + dc_s) * 1000.0);
+            if (use_draft && sp_dr > 0 && n < (int)sizeof(line))
+                n += std::snprintf(line + n, sizeof(line) - n, " spec=%.0f%% (%d/%d)", 100.0 * sp_ac / sp_dr, sp_ac, sp_dr);
+            if (n_tc > 0 && n < (int)sizeof(line))
+                n += std::snprintf(line + n, sizeof(line) - n, " tools=%d", n_tc);
+            if (n < (int)sizeof(line))
+                std::snprintf(line + n, sizeof(line) - n, " total=%.0f ms\n", (pf_s + dc_s) * 1000.0);
+            std::fputs(line, stdout);
             std::fflush(stdout);
+            if (dbg_fp) {
+                std::fputs(line, dbg_fp);
+                std::fflush(dbg_fp);
+            }
         };
 
         auto build_chat_tc_json = [](const std::vector<ParsedToolCall>& tcs) {
@@ -4090,11 +4454,18 @@ int main(int argc, char** argv) {
             if (qpos != std::string::npos) path = path.substr(0, qpos);
 
             auto send_json = [&](int code, const char* status, const std::string& body) {
+                if (debug_log && code >= 400) {
+                    dbg_log("ERR", std::to_string(code) + " " + status + " " + method + " " + path + " body=" + body);
+                }
                 std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + status +
                     "\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n"
                     "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
                 send_str(cli, resp);
             };
+            if (debug_log && method != "OPTIONS") {
+                std::string raw_b = (req.size() >= body_off + clen) ? req.substr(body_off, clen) : req.substr(body_off);
+                dbg_log("REQ", method + " " + path + "\n--- headers ---\n" + hdrs + "\n--- body (" + std::to_string(raw_b.size()) + " B) ---\n" + raw_b);
+            }
 
             if (method == "OPTIONS") {
                 send_str(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n");
@@ -4129,8 +4500,8 @@ int main(int argc, char** argv) {
                     std::string formatted = j.contains("messages")
                         ? format_openai_messages(j["messages"], req_think, tools_ptr, tc_mode, tc_fn, loop_nudge)
                         : format_chat_prompt(j.value("prompt", ""), req_think);
-                    int req_max = j.value("max_tokens", j.value("max_completion_tokens", max_tokens));
-                    bool stream = j.value("stream", false);
+                    int req_max = json_int_opt(j, "max_tokens", json_int_opt(j, "max_completion_tokens", max_tokens));
+                    bool stream = json_bool_opt(j, "stream", false);
                     auto p_ids = tok.encode(formatted);
                     if (static_cast<int>(p_ids.size()) + 4 >= max_seq) {
                         send_json(400, "Bad Request", "{\"error\":\"prompt exceeds max_seq\"}");
@@ -4138,8 +4509,11 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     int limit = std::max(1, std::min(req_max, max_seq - static_cast<int>(p_ids.size()) - 1));
-                    bool from_disk = false;
-                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk);
+                    bool from_disk = false, from_rollback = false;
+                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk, from_rollback, loop_nudge);
+                    if (loop_nudge && cached_prefix > 0 && !srv_cached_toks.empty() && pcache.rb_toks.empty()) {
+                        pcache.save_local_rollback(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                    }
                     std::vector<int> turn_in(p_ids.begin() + cached_prefix, p_ids.end());
 
                     ServeTurnParser::SecState init_st = ServeTurnParser::SEC_NONE;
@@ -4151,14 +4525,28 @@ int main(int argc, char** argv) {
                         init_st = ServeTurnParser::SEC_TEXT;
                     }
                     ServeTurnParser parser;
-                    parser.init(false, tools_active, init_st, init_tn, stop_seqs);
+                    parser.init(false, tools_active, init_st, init_tn, stop_seqs, req_seq);
 
                     std::string req_id = "chatcmpl-n2-" + std::to_string(req_seq);
                     double pf_s = 0.0, dc_s = 0.0;
                     int gen_count = 0, end_pos = 0, last_fed_tok = -1, sp_dr = 0, sp_ac = 0;
                     std::vector<int> recent_toks;
+                    std::string raw_gen;
                     const int new_prompt_n = static_cast<int>(turn_in.size());
                     const bool allow_multi = (req_think > 0.0f || tools_active);
+                    if (debug_log) {
+                        std::ostringstream ps;
+                        ps << "id=" << req_id << " prompt_tokens=" << p_ids.size()
+                           << " cached=" << cached_prefix << (from_disk ? "/disk" : (from_rollback ? "/rollback" : ""))
+                           << " rb_mb=" << (pcache.rb_blob.size() / 1048576.0)
+                           << " new=" << new_prompt_n << " limit=" << limit << " stream=" << (stream ? 1 : 0)
+                           << " temp=" << req_sp.temp << " top_p=" << req_sp.top_p << " min_p=" << req_sp.min_p
+                           << " think=" << req_think << " think_budget=" << req_think_budget
+                           << " tools=" << (tools_active ? 1 : 0) << " tc_mode=" << tc_mode
+                           << " loop_nudge=" << (loop_nudge ? 1 : 0)
+                           << "\n--- formatted prompt ---\n" << formatted;
+                        dbg_log("CHAT_PROMPT", ps.str());
+                    }
 
                     if (stream) {
                         send_str(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
@@ -4189,31 +4577,44 @@ int main(int argc, char** argv) {
                         };
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, req_think > 0.0f, req_think_budget,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             allow_multi);
                         parser.flush();
                         feed_closing_end_msg(end_pos, last_fed_tok, &srv_cached_toks, true);
-                        pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (!loop_nudge) pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
                         const char* finish_r = !parser.tool_calls.empty() ? "tool_calls" : (gen_count >= limit && !parser.stopped_by_seq ? "length" : "stop");
+                        if (debug_log) {
+                            dbg_log("CHAT_OUT", "id=" + req_id + " finish=" + finish_r +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- reasoning ---\n" + parser.full_reasoning +
+                                "\n--- text ---\n" + parser.full_text +
+                                "\n--- tool_calls ---\n" + build_chat_tc_json(parser.tool_calls).dump());
+                        }
                         nlohmann::json fin = {
                             {"id", req_id}, {"object", "chat.completion.chunk"}, {"model", "neutrino-2"},
                             {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_r}}}},
                             {"usage", {{"prompt_tokens", static_cast<int>(p_ids.size())}, {"completion_tokens", gen_count}, {"total_tokens", static_cast<int>(p_ids.size()) + gen_count}}},
-                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk)}
+                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk, from_rollback)}
                         };
                         send_str(cli, "data: " + fin.dump() + "\n\ndata: [DONE]\n\n");
                     } else {
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, req_think > 0.0f, req_think_budget,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             allow_multi);
                         parser.flush();
                         feed_closing_end_msg(end_pos, last_fed_tok, &srv_cached_toks, true);
-                        pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (!loop_nudge) pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
                         nlohmann::json msg = {{"role", "assistant"}};
                         if (!parser.tool_calls.empty()) {
                             msg["content"] = parser.full_text.empty() ? nlohmann::json(nullptr) : nlohmann::json(parser.full_text);
@@ -4223,15 +4624,22 @@ int main(int argc, char** argv) {
                         }
                         if (!parser.full_reasoning.empty()) msg["reasoning_content"] = parser.full_reasoning;
                         const char* finish_r = !parser.tool_calls.empty() ? "tool_calls" : (gen_count >= limit && !parser.stopped_by_seq ? "length" : "stop");
+                        if (debug_log) {
+                            dbg_log("CHAT_OUT", "id=" + req_id + " finish=" + finish_r +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- reasoning ---\n" + parser.full_reasoning +
+                                "\n--- text ---\n" + parser.full_text +
+                                "\n--- tool_calls ---\n" + build_chat_tc_json(parser.tool_calls).dump());
+                        }
                         nlohmann::json resp = {
                             {"id", req_id}, {"object", "chat.completion"}, {"model", "neutrino-2"},
                             {"choices", {{{"index", 0}, {"message", msg}, {"finish_reason", finish_r}}}},
                             {"usage", {{"prompt_tokens", static_cast<int>(p_ids.size())}, {"completion_tokens", gen_count}, {"total_tokens", static_cast<int>(p_ids.size()) + gen_count}}},
-                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk)}
+                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk, from_rollback)}
                         };
                         send_json(200, "OK", resp.dump());
                     }
-                    log_http("chat", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, static_cast<int>(parser.tool_calls.size()), from_disk);
+                    log_http("chat", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, static_cast<int>(parser.tool_calls.size()), from_disk, from_rollback);
                 } catch (const std::exception& ex) {
                     nlohmann::json err = {{"error", ex.what()}};
                     send_json(400, "Bad Request", err.dump());
@@ -4248,8 +4656,8 @@ int main(int argc, char** argv) {
                     }
                     SampleParams req_sp = parse_req_sample_params(j, def_sp);
                     auto stop_seqs = extract_stop_seqs(j);
-                    int req_max = j.value("max_tokens", max_tokens);
-                    bool stream = j.value("stream", false);
+                    int req_max = json_int_opt(j, "max_tokens", max_tokens);
+                    bool stream = json_bool_opt(j, "stream", false);
                     auto p_ids = tok.encode(prompt_str);
                     if (p_ids.empty()) p_ids.push_back(tok.eos_id);
                     if (static_cast<int>(p_ids.size()) + 4 >= max_seq) {
@@ -4258,17 +4666,27 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     int limit = std::max(1, std::min(req_max, max_seq - static_cast<int>(p_ids.size()) - 1));
-                    bool from_disk = false;
-                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk);
+                    bool from_disk = false, from_rollback = false;
+                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk, from_rollback, false);
                     std::vector<int> turn_in(p_ids.begin() + cached_prefix, p_ids.end());
 
                     ServeTurnParser parser;
-                    parser.init(true, false, ServeTurnParser::SEC_TEXT, "", stop_seqs);
+                    parser.init(true, false, ServeTurnParser::SEC_TEXT, "", stop_seqs, req_seq);
                     std::string req_id = "cmpl-n2-" + std::to_string(req_seq);
                     double pf_s = 0.0, dc_s = 0.0;
                     int gen_count = 0, end_pos = 0, last_fed_tok = -1, sp_dr = 0, sp_ac = 0;
                     std::vector<int> recent_toks;
+                    std::string raw_gen;
                     const int new_prompt_n = static_cast<int>(turn_in.size());
+                    if (debug_log) {
+                        std::ostringstream ps;
+                        ps << "id=" << req_id << " prompt_tokens=" << p_ids.size()
+                           << " cached=" << cached_prefix << (from_disk ? "/disk" : "")
+                           << " new=" << new_prompt_n << " limit=" << limit << " stream=" << (stream ? 1 : 0)
+                           << " temp=" << req_sp.temp << " top_p=" << req_sp.top_p << " min_p=" << req_sp.min_p
+                           << "\n--- formatted prompt ---\n" << prompt_str;
+                        dbg_log("CMPL_PROMPT", ps.str());
+                    }
 
                     if (stream) {
                         send_str(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
@@ -4281,39 +4699,55 @@ int main(int argc, char** argv) {
                         };
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, true, 0,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             true);
                         parser.flush();
                         pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
                         const char* finish_r = (gen_count >= limit && !parser.stopped_by_seq) ? "length" : "stop";
+                        if (debug_log) {
+                            dbg_log("CMPL_OUT", "id=" + req_id + " finish=" + finish_r +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- text ---\n" + parser.full_text);
+                        }
                         nlohmann::json fin = {
                             {"id", req_id}, {"object", "text_completion"}, {"model", "neutrino-2"},
                             {"choices", {{{"index", 0}, {"text", ""}, {"finish_reason", finish_r}}}},
                             {"usage", {{"prompt_tokens", static_cast<int>(p_ids.size())}, {"completion_tokens", gen_count}, {"total_tokens", static_cast<int>(p_ids.size()) + gen_count}}},
-                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk)}
+                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk, from_rollback)}
                         };
                         send_str(cli, "data: " + fin.dump() + "\n\ndata: [DONE]\n\n");
                     } else {
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, true, 0,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             true);
                         parser.flush();
                         pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
                         const char* finish_r = (gen_count >= limit && !parser.stopped_by_seq) ? "length" : "stop";
+                        if (debug_log) {
+                            dbg_log("CMPL_OUT", "id=" + req_id + " finish=" + finish_r +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- text ---\n" + parser.full_text);
+                        }
                         nlohmann::json resp = {
                             {"id", req_id}, {"object", "text_completion"}, {"model", "neutrino-2"},
                             {"choices", {{{"index", 0}, {"text", parser.full_text}, {"finish_reason", finish_r}}}},
                             {"usage", {{"prompt_tokens", static_cast<int>(p_ids.size())}, {"completion_tokens", gen_count}, {"total_tokens", static_cast<int>(p_ids.size()) + gen_count}}},
-                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk)}
+                            {"timings", make_timings(new_prompt_n, cached_prefix, pf_s, gen_count, dc_s, use_draft, sp_dr, sp_ac, from_disk, from_rollback)}
                         };
                         send_json(200, "OK", resp.dump());
                     }
-                    log_http("cmpl", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, 0, from_disk);
+                    log_http("cmpl", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, 0, from_disk, from_rollback);
                 } catch (const std::exception& ex) {
                     nlohmann::json err = {{"error", ex.what()}};
                     send_json(400, "Bad Request", err.dump());
@@ -4376,8 +4810,8 @@ int main(int argc, char** argv) {
                     }
                     bool loop_nudge = tools_active && detect_history_tool_loop(msgs);
                     std::string formatted = format_openai_messages(msgs, req_think, tools_ptr, tc_mode, tc_fn, loop_nudge);
-                    int req_max = j.value("max_output_tokens", j.value("max_tokens", max_tokens));
-                    bool stream = j.value("stream", false);
+                    int req_max = json_int_opt(j, "max_output_tokens", json_int_opt(j, "max_tokens", max_tokens));
+                    bool stream = json_bool_opt(j, "stream", false);
                     auto p_ids = tok.encode(formatted);
                     if (static_cast<int>(p_ids.size()) + 4 >= max_seq) {
                         send_json(400, "Bad Request", "{\"error\":\"prompt exceeds max_seq\"}");
@@ -4385,8 +4819,11 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     int limit = std::max(1, std::min(req_max, max_seq - static_cast<int>(p_ids.size()) - 1));
-                    bool from_disk = false;
-                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk);
+                    bool from_disk = false, from_rollback = false;
+                    int cached_prefix = restore_prefix_for_req(p_ids, from_disk, from_rollback, loop_nudge);
+                    if (loop_nudge && cached_prefix > 0 && !srv_cached_toks.empty() && pcache.rb_toks.empty()) {
+                        pcache.save_local_rollback(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                    }
                     std::vector<int> turn_in(p_ids.begin() + cached_prefix, p_ids.end());
 
                     ServeTurnParser::SecState init_st = ServeTurnParser::SEC_NONE;
@@ -4398,14 +4835,28 @@ int main(int argc, char** argv) {
                         init_st = ServeTurnParser::SEC_TEXT;
                     }
                     ServeTurnParser parser;
-                    parser.init(false, tools_active, init_st, init_tn, stop_seqs);
+                    parser.init(false, tools_active, init_st, init_tn, stop_seqs, req_seq);
 
                     std::string resp_id = "resp_n2_" + std::to_string(req_seq);
                     double pf_s = 0.0, dc_s = 0.0;
                     int gen_count = 0, end_pos = 0, last_fed_tok = -1, sp_dr = 0, sp_ac = 0;
                     std::vector<int> recent_toks;
+                    std::string raw_gen;
                     const int new_prompt_n = static_cast<int>(turn_in.size());
                     const bool allow_multi = (req_think > 0.0f || tools_active);
+                    if (debug_log) {
+                        std::ostringstream ps;
+                        ps << "id=" << resp_id << " prompt_tokens=" << p_ids.size()
+                           << " cached=" << cached_prefix << (from_disk ? "/disk" : (from_rollback ? "/rollback" : ""))
+                           << " rb_mb=" << (pcache.rb_blob.size() / 1048576.0)
+                           << " new=" << new_prompt_n << " limit=" << limit << " stream=" << (stream ? 1 : 0)
+                           << " temp=" << req_sp.temp << " top_p=" << req_sp.top_p << " min_p=" << req_sp.min_p
+                           << " think=" << req_think << " think_budget=" << req_think_budget
+                           << " tools=" << (tools_active ? 1 : 0) << " tc_mode=" << tc_mode
+                           << " loop_nudge=" << (loop_nudge ? 1 : 0)
+                           << "\n--- formatted prompt ---\n" << formatted;
+                        dbg_log("RESP_PROMPT", ps.str());
+                    }
 
                     auto build_resp_obj = [&](const std::string& status_s) {
                         nlohmann::json output = nlohmann::json::array();
@@ -4464,27 +4915,47 @@ int main(int argc, char** argv) {
                         };
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, req_think > 0.0f, req_think_budget,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             allow_multi);
                         parser.flush();
                         feed_closing_end_msg(end_pos, last_fed_tok, &srv_cached_toks, true);
-                        pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (!loop_nudge) pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (debug_log) {
+                            dbg_log("RESP_OUT", "id=" + resp_id + " finish=completed" +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- reasoning ---\n" + parser.full_reasoning +
+                                "\n--- text ---\n" + parser.full_text +
+                                "\n--- tool_calls ---\n" + build_chat_tc_json(parser.tool_calls).dump());
+                        }
                         send_ev("response.completed", {{"type", "response.completed"}, {"response", build_resp_obj("completed")}});
                     } else {
                         run_chat_turn(cached_prefix, turn_in, limit, req_sp, req_think > 0.0f, req_think_budget,
                             recent_toks, last_fed_tok, &srv_cached_toks,
-                            [&](int tid, const std::string& piece) { return parser.feed(tid, piece); },
+                            [&](int tid, const std::string& piece) {
+                                if (debug_log) { raw_gen += "["; raw_gen += std::to_string(tid); raw_gen += "]"; raw_gen += piece; }
+                                return parser.feed(tid, piece);
+                            },
                             pf_s, dc_s, gen_count, end_pos, &sp_dr, &sp_ac,
-                            [&]() { pcache.save_snapshot(p_ids, use_gpu, cu, st, gd, cpu_eng); },
+                            {},
                             allow_multi);
                         parser.flush();
                         feed_closing_end_msg(end_pos, last_fed_tok, &srv_cached_toks, true);
-                        pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (!loop_nudge) pcache.save_snapshot(srv_cached_toks, use_gpu, cu, st, gd, cpu_eng);
+                        if (debug_log) {
+                            dbg_log("RESP_OUT", "id=" + resp_id + " finish=completed" +
+                                "\n--- raw_gen ---\n" + raw_gen +
+                                "\n--- reasoning ---\n" + parser.full_reasoning +
+                                "\n--- text ---\n" + parser.full_text +
+                                "\n--- tool_calls ---\n" + build_chat_tc_json(parser.tool_calls).dump());
+                        }
                         send_json(200, "OK", build_resp_obj("completed").dump());
                     }
-                    log_http("resp", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, static_cast<int>(parser.tool_calls.size()), from_disk);
+                    log_http("resp", static_cast<int>(p_ids.size()), cached_prefix, new_prompt_n, pf_s, gen_count, dc_s, sp_dr, sp_ac, static_cast<int>(parser.tool_calls.size()), from_disk, from_rollback);
                 } catch (const std::exception& ex) {
                     nlohmann::json err = {{"error", ex.what()}};
                     send_json(400, "Bad Request", err.dump());
@@ -4494,6 +4965,7 @@ int main(int argc, char** argv) {
             }
             sock_close(cli);
         }
+        if (dbg_fp) std::fclose(dbg_fp);
         sock_close(srv);
         destroy_graphs();
         return 0;

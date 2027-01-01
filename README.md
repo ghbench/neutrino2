@@ -7,20 +7,22 @@ Standalone C++17 / CUDA inference engine for **Neutrino-2** (`FERMV51` + `FERMSP
 > - **AI-assisted development:** This codebase was developed with the assistance of AI coding tools (vibe coded) and is provided as-is. Please review carefully before production use.
 > - **Maintenance:** Provided as-is and not actively maintained; feel free to fork.
 
-- **GPU by default, auto CPU fallback:** Dynamically loads `nvcuda.dll` (Windows) or `libcuda.so.1` (Linux) using embedded AOT PTX for `sm_61` (Pascal), `sm_75` (Turing), and `sm_86` (Ampere+). Falls back automatically to OpenMP + AVX2/FMA CPU kernels if no compatible CUDA GPU is present (or pass `--cpu`).
+- **GPU by default, auto CPU fallback:** Dynamically loads `nvcuda.dll` (Windows) or `libcuda.so.1` (Linux) using embedded AOT PTX for `sm_61` (Pascal), `sm_75` (Turing), and `sm_86` (Ampere+). Falls back automatically to OpenMP + AVX2/FMA CPU kernels if no compatible CUDA GPU is present (or pass `--backend cpu` / `--cpu`).
 - **No external runtime DLLs (Windows static build):** Links only `KERNEL32.dll`, `msvcrt.dll`, and `WS2_32.dll`.
 - **Fits on 6–8 GB GPUs:** Runs the native ~4.8 GB `FERMV51` weights directly without re-quantizing, with `fp16`, `q8`, or `q4` (`n2kv4`) KV cache on both GPU and CPU.
 
 ## Features
 
-- **KV Cache Quantization (`--kv-cache`):** `fp16` (default), `q8`, or `q4` (`n2kv4` 4-bit) on both GPU and CPU — fits 26.4B parameters + context in ~4.8 GiB VRAM.
-- **Speculative Decoding (`--draft`):** Supports `FERMSPC1` draft weights with `--draft-k` (default `4`) and `--draft-p-min` (default `0.4`), greedy & sampled verification, fused small-batch `B = 2..5` MoE / multi-vector LM head kernels, and per-step CUDA Graphs.
-- **Sampling & Reasoning Controls:** `--temp`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, DRY penalty (`--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-last-n`), `--thinking` / `--effort` (`none`..`xhigh` or `0.0..0.99`), and `--thinking-budget`.
-- **Interactive CLI (`--cli`):** Multi-turn chat with `/clear` and `/exit`.
-- **OpenAI-Compatible HTTP Server (`--serve`):**
-  - Endpoints: `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `GET /v1/models` (streaming SSE and non-streaming).
-  - Tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, JSON repair, and tool-loop guard).
-  - Multi-client host-RAM LRU prefix KV cache (`--serve-cache-mb`, default `512`) with optional disk spill (`--prefix-cache-dir`).
+- **KV Cache Quantization (`--kv-cache` / `--kv`):** `fp16` (`f16`, default), `q8` (`int8` / `balanced`), `q4` (`n2kv4` / `int4` / `compact`), or `auto` on both GPU and CPU — fits 26.4B parameters + context in ~4.8 GiB VRAM.
+- **Speculative Decoding (`--draft` / `--no-spec`):** Supports `FERMSPC1` draft weights with `--draft-k` (default `4`) and `--draft-p-min` (default `0.4`), `--no-spec` to skip loading any supplied draft path, greedy & sampled verification, fused small-batch `B = 2..5` MoE / multi-vector LM head kernels, and per-step CUDA Graphs.
+- **Sampling & Reasoning Controls:** `--temp` / `--temperature`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, DRY penalty (`--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-last-n`), `--thinking` / `--effort` / `--reasoning-effort` (`none`..`xhigh` or `0.0..0.99`), and `--thinking-budget`.
+- **CLI & Flag Aliases:** Optional `serve` / `chat` first-arg subcommands, `--backend auto|cuda|gpu|native|cpu` (with `--cpu` alias), and `--max-seq` / `--max-context` / `--ctx` accepting `k`/`K` suffixes (e.g., `16k`, `128k`).
+- **Interactive CLI (`--cli` / `chat`):** Multi-turn chat with `/clear` and `/exit`.
+- **OpenAI-Compatible HTTP Server (`--serve` / `serve`):**
+  - Endpoints: `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `GET /v1/models`, `GET /health` (streaming SSE and non-streaming).
+  - Tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, unique per-request `call_n2_<req>_<idx>` IDs, JSON repair, and period-`2..6` + noisy tool-loop guard).
+  - Multi-client host-RAM LRU prefix KV cache (`--serve-cache-mb`, default `512`) with linear-lineage pruning, lightweight auto-freed RAM local+conv rollback checkpoint for temporary loop-nudge turns, and optional disk spill (`--prefix-cache-dir`).
+  - Verbose logging: `--debug` and `--debug-log PATH` to log HTTP requests, headers, bodies, formatted prompts, raw token stream, parsed output/tool calls, and errors to stdout and disk.
 - **CPU Optimizations (`--cpu`):** Runtime-dispatched AVX2+FMA kernels, `int8` codebooks, LRU hot-expert cache (`--cpu-cache-mb`, default `1024`), and cached R3 rotations.
 
 ## Measured Performance (`--kv-cache q4`)
@@ -129,7 +131,7 @@ python gen_ptx.py
   --prompt "Write a short paragraph about Mars."
 ```
 
-Force CPU mode with `--cpu` (and optionally `--threads N --cpu-cache-mb 1024`). Run `./neutrino2 --help` for all flags.
+Force CPU mode with `--backend cpu` (or `--cpu`), optionally with `--threads N --cpu-cache-mb 1024`. Run `./neutrino2 --help` for all flags.
 
 ## Third-Party Libraries & License
 
